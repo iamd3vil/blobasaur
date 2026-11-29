@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use blobasaur::config::Cfg;
+use blobasaur::config::{Cfg, CompressionConfig, CompressionType};
 use blobasaur::server;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -21,9 +21,8 @@ impl Drop for Server {
     }
 }
 
-async fn start(max_request_size_mb: Option<u64>) -> Server {
-    let dir = TempDir::new().unwrap();
-    let cfg = Cfg {
+fn test_cfg(dir: &TempDir) -> Cfg {
+    Cfg {
         data_dir: dir.path().to_string_lossy().into_owned(),
         num_shards: 1,
         storage_compression: None,
@@ -36,9 +35,17 @@ async fn start(max_request_size_mb: Option<u64>) -> Server {
         metrics: None,
         sqlite: None,
         shutdown_timeout_secs: None,
-        max_request_size_mb,
+        max_request_size_mb: None,
         cleanup_chunk_size: None,
         cleanup_interval_secs: None,
+    }
+}
+
+async fn start(max_request_size_mb: Option<u64>) -> Server {
+    let dir = TempDir::new().unwrap();
+    let cfg = Cfg {
+        max_request_size_mb,
+        ..test_cfg(&dir)
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -556,5 +563,101 @@ async fn ttl_reports_the_ttl_that_was_set() {
             server.call(&[b"TTL", b"k"]).await.as_deref(),
             Some(expected.as_str())
         );
+    }
+}
+
+/// A server on a data dir the caller keeps, so the dir can be reopened with
+/// another config after [`DirServer::stop`].
+struct DirServer {
+    addr: SocketAddr,
+    shutdown: CancellationToken,
+    handle: tokio::task::JoinHandle<miette::Result<()>>,
+}
+
+impl DirServer {
+    async fn start(cfg: Cfg) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = CancellationToken::new();
+        let handle = tokio::spawn(server::run(cfg, listener, shutdown.clone()));
+        let mut client = Client(BufReader::new(TcpStream::connect(addr).await.unwrap()));
+        client.send(&request(&[b"PING"])).await;
+        assert_eq!(client.line().await.as_deref(), Some("+PONG"));
+        DirServer {
+            addr,
+            shutdown,
+            handle,
+        }
+    }
+
+    async fn connect(&self) -> Client {
+        Client(BufReader::new(TcpStream::connect(self.addr).await.unwrap()))
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        self.handle.await.unwrap().unwrap();
+    }
+}
+
+fn compression(algorithm: Option<CompressionType>) -> Option<CompressionConfig> {
+    algorithm.map(|algorithm| CompressionConfig {
+        enabled: true,
+        algorithm,
+        level: None,
+    })
+}
+
+#[tokio::test]
+async fn undecodable_stored_value_replies_error_and_keeps_connection() {
+    let value = b"hello-hello-hello-hello";
+    // Values carry no marker of their encoding, so these don't decode after
+    // the switch. That should fail the read, not drop the connection.
+    for (written_with, read_with) in [
+        (None, Some(CompressionType::Zstd)),
+        (Some(CompressionType::Zstd), Some(CompressionType::Lz4)),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let server = DirServer::start(Cfg {
+            storage_compression: compression(written_with),
+            ..test_cfg(&dir)
+        })
+        .await;
+        let mut client = server.connect().await;
+        client.send(&request(&[b"SET", b"k", value])).await;
+        assert_eq!(client.line().await.as_deref(), Some("+OK"));
+        client.send(&request(&[b"HSET", b"ns", b"f", value])).await;
+        assert_eq!(client.line().await.as_deref(), Some(":1"));
+        drop(client);
+        server.stop().await;
+
+        let server = DirServer::start(Cfg {
+            storage_compression: compression(read_with),
+            ..test_cfg(&dir)
+        })
+        .await;
+        let mut client = server.connect().await;
+        let mut pipeline = request(&[b"GET", b"k"]);
+        pipeline.extend(request(&[b"HGET", b"ns", b"f"]));
+        pipeline.extend(request(&[b"PING"]));
+        pipeline.extend(request(&[b"SET", b"new", value]));
+        pipeline.extend(request(&[b"GET", b"new"]));
+        client.send(&pipeline).await;
+
+        let case = format!("written with {written_with:?}, read with {read_with:?}");
+        for command in ["GET", "HGET"] {
+            let reply = client.line().await;
+            assert!(
+                reply
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("-ERR failed to decompress stored value")),
+                "{command} {case}: {reply:?}"
+            );
+        }
+        assert_eq!(client.line().await.as_deref(), Some("+PONG"), "{case}");
+        assert_eq!(client.line().await.as_deref(), Some("+OK"), "{case}");
+        assert_eq!(client.bulk().await, value, "{case}");
+        drop(client);
+        server.stop().await;
     }
 }

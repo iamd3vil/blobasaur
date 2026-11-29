@@ -74,7 +74,7 @@ Blocking-pool size, worker-local queue depth, poll counts, and work-steal counts
 
 ### Read Metrics
 
-- `blobasaur_reads_total{command,source,result}` - GET/HGET lookups. `command` is `get` or `hget`. `source` is `inflight` if the inflight cache answered (an async write or delete acknowledged but not yet committed; only used with `async_write`, and an entry lasts until its batch commits), otherwise `sqlite`. `result` is `hit` (value found), `miss` (nothing found, including a pending delete or a missing namespace table), or `error` (SQLite error)
+- `blobasaur_reads_total{command,source,result}` - GET/HGET lookups. `command` is `get` or `hget`. `source` is `inflight` if the inflight cache answered (an async write or delete acknowledged but not yet committed; only used with `async_write`, and an entry lasts until its batch commits), otherwise `sqlite`. `result` is `hit` (value found), `miss` (nothing found, including a pending delete or a missing namespace table), or `error` (a SQLite error, or a stored value that fails to decompress with the configured `storage_compression`)
 
 ### Error Metrics
 
