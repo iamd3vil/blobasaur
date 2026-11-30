@@ -40,10 +40,10 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    - name: Cache tla2tools.jar
+    - name: Cache everystate
       uses: actions/cache@v4
       with:
-        path: ~/.cache/tla2tools
-        key: tla2tools-v1.7.4
-    - name: Run TLC model checks (${{ matrix.suite }})
+        path: ~/.cache/everystate
+        key: everystate-v0.4.2-${{ runner.os }}-${{ runner.arch }}
+    - name: Run TLA+ model checks (${{ matrix.suite }})
       run: ./specs/check.sh "${{ matrix.suite }}"

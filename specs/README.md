@@ -1,6 +1,6 @@
 # Blobasaur TLA+ Specifications
 
-Formal models of Blobasaur's concurrency and distributed protocols, checked with [TLC](https://github.com/tlaplus/tlaplus).
+Formal models of Blobasaur's concurrency and distributed protocols, checked with [everystate](https://github.com/mattzcarey/everystate) (a Rust TLC-compatible TLA+ model checker).
 
 ## 1. `AsyncWrite.tla`
 
@@ -49,8 +49,10 @@ Models Blobasaur's cluster routing and Chitchat gossip protocol (`src/cluster.rs
 
 ## Running locally
 
-Requires Java 11+ (`java` on `PATH`). The script caches `tla2tools.jar` in `~/.cache/tla2tools/tla2tools.jar` (or uses `$TLA2TOOLS_JAR` if set):
+Uses `everystate` by default with no Java runtime required, caching the binary in `~/.cache/everystate/v0.4.2/everystate` (or using `$EVERYSTATE_BIN` if set):
 
 ```bash
 ./specs/check.sh
 ```
+
+Set `CHECKER=tlc` to run with Java TLC instead (requires Java 11+, cached at `~/.cache/tla2tools/tla2tools.jar` or `$TLA2TOOLS_JAR`), which supports disk-backed queues for larger state spaces.
