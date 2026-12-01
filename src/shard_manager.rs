@@ -2392,6 +2392,18 @@ async fn ensure_namespaced_table_exists(
     }
 }
 
+/// One chunk of expired rows after the `(expires_at, rowid)` cursor, in the
+/// expiry index's order: binds are now, the cursor's expires_at and rowid, then
+/// the limit.
+fn expired_select_sql(escaped_table: &str) -> String {
+    format!(
+        "SELECT rowid, key, expires_at FROM \"{escaped_table}\"
+         WHERE expires_at IS NOT NULL AND expires_at <= ? AND (expires_at, rowid) > (?, ?)
+         ORDER BY expires_at, rowid
+         LIMIT ?"
+    )
+}
+
 /// Deletes expired rows from `table` in chunks of `chunk_size`, skipping any
 /// key currently present in `inflight_cache` so a stalled reader cannot miss an
 /// intermediate expired row while a newer async write for the same key is still
@@ -2413,19 +2425,17 @@ async fn delete_expired(
 ) -> Result<u64, sqlx::Error> {
     const MAX_IN_PARAMS: usize = 500;
     let escaped = table.replace('"', "\"\"");
-    let select_query = format!(
-        "SELECT rowid, key FROM \"{escaped}\"
-         WHERE expires_at IS NOT NULL AND expires_at <= ? AND rowid > ?
-         ORDER BY rowid
-         LIMIT ?"
-    );
+    let select_query = expired_select_sql(&escaped);
     let mut total = 0;
-    let mut last_rowid: i64 = 0;
+    // Keyset cursor in the expires_at index's own order, so each chunk is an
+    // index range read. Paging by rowid alone makes SQLite walk the whole table.
+    let mut cursor: (i64, i64) = (i64::MIN, 0);
     loop {
         let mut conn = pool.acquire().await?;
-        let candidates: Vec<(i64, String)> = sqlx::query_as(&select_query)
+        let candidates: Vec<(i64, String, i64)> = sqlx::query_as(&select_query)
             .bind(now)
-            .bind(last_rowid)
+            .bind(cursor.0)
+            .bind(cursor.1)
             .bind(chunk_size)
             .fetch_all(&mut *conn)
             .await?;
@@ -2434,10 +2444,11 @@ async fn delete_expired(
         if fetched == 0 {
             return Ok(total);
         }
-        last_rowid = candidates[fetched - 1].0;
+        let (last_rowid, _, last_expires_at) = candidates[fetched - 1];
+        cursor = (last_expires_at, last_rowid);
 
         let mut to_delete: Vec<i64> = Vec::with_capacity(fetched);
-        for (rowid, key) in candidates {
+        for (rowid, key, _) in candidates {
             let is_inflight = match namespace {
                 Some(ns) => inflight_cache.contains_key(&namespaced_key(ns, &key)),
                 None => inflight_cache.contains_key(&key),
@@ -2830,6 +2841,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(keys, vec![("forever".into(),), ("live".into(),)]);
+    }
+
+    #[tokio::test]
+    async fn delete_expired_reads_the_expiry_index_without_sorting() {
+        let (_dir, pool) = create_test_pool().await;
+        // EXPLAIN QUERY PLAN doesn't check for schema changes, so a pooled
+        // connection opened before CREATE INDEX would plan without it. Running
+        // a real query first makes this connection load the current schema.
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("SELECT 1 FROM blobs LIMIT 1")
+            .fetch_optional(&mut *conn)
+            .await
+            .unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            expired_select_sql("blobs")
+        ))
+        .bind(0_i64)
+        .bind(i64::MIN)
+        .bind(0_i64)
+        .bind(10_u32)
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        let plan: Vec<String> = plan.into_iter().map(|row| row.3).collect();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING INDEX idx_expires_at")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
     }
 
     #[tokio::test]
