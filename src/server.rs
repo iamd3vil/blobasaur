@@ -599,6 +599,46 @@ async fn decompress_if_enabled(
     Ok(data)
 }
 
+/// Decompresses a stored GET/HGET value and writes it as a bulk reply. Values
+/// don't record how they were compressed, so one written under a different
+/// `storage_compression` may not decode. That read gets an error reply, and the
+/// connection stays open for the client's next command.
+async fn reply_stored_value(
+    stream: &mut TcpStream,
+    state: &Arc<AppState>,
+    command: &'static str,
+    source: &'static str,
+    key: &str,
+    data: Bytes,
+    value_size: &metrics::Histogram,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let data = match decompress_if_enabled(state, data).await {
+        Ok(data) => Some(data),
+        Err(e) => {
+            tracing::error!(
+                "Failed to decompress stored value for {} key {}: {} \
+                 (was it written with a different storage_compression?)",
+                command.to_uppercase(),
+                key,
+                e
+            );
+            None
+        }
+    };
+    let Some(data) = data else {
+        state.metrics.record_read(command, source, "error");
+        state.metrics.record_error("storage");
+        let response = BytesFrame::Error("ERR failed to decompress stored value".into());
+        stream.write_all(&serialize_frame(&response)).await?;
+        return Ok(());
+    };
+
+    state.metrics.record_read(command, source, "hit");
+    value_size.record(data.len() as f64);
+    write_bulk(stream, &data).await?;
+    Ok(())
+}
+
 /// Writes `data` as a bulk string reply. Unlike `serialize_frame`, this doesn't
 /// copy the value into a frame buffer first.
 async fn write_bulk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
@@ -623,12 +663,8 @@ async fn handle_get(
         Some(Pending::Value {
             data, expires_at, ..
         }) if !shard_manager::is_expired_at(expires_at, read_ts) => {
-            state.metrics.record_read("get", "inflight", "hit");
-            // Decompress if needed
-            let data = decompress_if_enabled(state, data).await?;
-
-            state.metrics.value_size_get_bytes.record(data.len() as f64);
-            write_bulk(stream, &data).await?;
+            let value_size = &state.metrics.value_size_get_bytes;
+            reply_stored_value(stream, state, "get", "inflight", &key, data, value_size).await?;
             return Ok(());
         }
         // A queued DEL, or a queued SET that has already expired.
@@ -659,12 +695,9 @@ async fn handle_get(
     .await
     {
         Ok(Some(row)) => {
-            state.metrics.record_read("get", "sqlite", "hit");
-            // Decompress if needed
-            let data = decompress_if_enabled(state, row.0.into()).await?;
-
-            state.metrics.value_size_get_bytes.record(data.len() as f64);
-            write_bulk(stream, &data).await?;
+            let value_size = &state.metrics.value_size_get_bytes;
+            let data = row.0.into();
+            reply_stored_value(stream, state, "get", "sqlite", &key, data, value_size).await?;
         }
         Ok(None) => {
             state.metrics.record_read("get", "sqlite", "miss");
@@ -1211,15 +1244,9 @@ async fn handle_hget(
         Some(Pending::Value {
             data, expires_at, ..
         }) if !shard_manager::is_expired_at(expires_at, read_ts) => {
-            state.metrics.record_read("hget", "inflight", "hit");
-            // Decompress if needed
-            let data = decompress_if_enabled(state, data).await?;
-
-            state
-                .metrics
-                .value_size_hget_bytes
-                .record(data.len() as f64);
-            write_bulk(stream, &data).await?;
+            let value_size = &state.metrics.value_size_hget_bytes;
+            let key = &namespaced_key;
+            reply_stored_value(stream, state, "hget", "inflight", key, data, value_size).await?;
             return Ok(());
         }
         // A queued HDEL, or a queued HSETEX that has already expired.
@@ -1254,15 +1281,10 @@ async fn handle_hget(
     .await
     {
         Ok(Some(row)) => {
-            state.metrics.record_read("hget", "sqlite", "hit");
-            // Decompress if needed
-            let data = decompress_if_enabled(state, row.0.into()).await?;
-
-            state
-                .metrics
-                .value_size_hget_bytes
-                .record(data.len() as f64);
-            write_bulk(stream, &data).await?;
+            let value_size = &state.metrics.value_size_hget_bytes;
+            let key = &namespaced_key;
+            let data = row.0.into();
+            reply_stored_value(stream, state, "hget", "sqlite", key, data, value_size).await?;
         }
         Ok(None) => {
             state.metrics.record_read("hget", "sqlite", "miss");
@@ -6512,6 +6534,132 @@ mod tests {
         })
         .await;
         assert_null(frame);
+
+        ctx.shutdown().await;
+    }
+
+    fn zstd_cfg(temp_dir: &TempDir, async_write: bool) -> Cfg {
+        let mut cfg = single_read_connection_cfg(temp_dir, async_write);
+        cfg.sqlite = None;
+        cfg.storage_compression = Some(crate::config::CompressionConfig {
+            enabled: true,
+            algorithm: crate::config::CompressionType::Zstd,
+            level: None,
+        });
+        cfg
+    }
+
+    async fn get_frame(ctx: &TestContext, key: &'static str) -> BytesFrame {
+        respond_with(ctx, |state, mut stream| {
+            Box::pin(async move { handle_get(&mut stream, &state, key.to_string()).await })
+        })
+        .await
+    }
+
+    /// Bytes that aren't a zstd frame, like a value stored before
+    /// `storage_compression` was turned on.
+    const NOT_ZSTD: &[u8] = b"hello-hello-hello-hello";
+
+    #[tokio::test]
+    async fn undecodable_stored_values_reply_with_an_error() {
+        use crate::metrics::rendered_value;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let temp_dir = TempDir::new().expect("temp dir");
+        let cfg = zstd_cfg(&temp_dir, false);
+        let ctx = TestContext::from_cfg(temp_dir, cfg).await;
+
+        respond_with(&ctx, |state, mut stream| {
+            Box::pin(async move {
+                handle_set(&mut stream, &state, "k".to_string(), v(b"v"), None).await
+            })
+        })
+        .await;
+        respond_with(&ctx, |state, mut stream| {
+            Box::pin(async move {
+                handle_hset(
+                    &mut stream,
+                    &state,
+                    "ns".to_string(),
+                    "f".to_string(),
+                    v(b"v"),
+                )
+                .await
+            })
+        })
+        .await;
+        assert_bulk_string(get_frame(&ctx, "k").await, b"v");
+        assert_bulk_string(hget_value(&ctx, "ns", "f").await, b"v");
+
+        let pool = &ctx.state.db_pools[ctx.state.get_shard("k")];
+        for table in ["blobs".to_string(), shard_manager::namespace_table("ns")] {
+            let key = if table == "blobs" { "k" } else { "f" };
+            sqlx::query(&format!("UPDATE {table} SET data = ? WHERE key = ?"))
+                .bind(NOT_ZSTD)
+                .bind(key)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+
+        assert_error_contains(
+            get_frame(&ctx, "k").await,
+            "failed to decompress stored value",
+        );
+        assert_error_contains(
+            hget_value(&ctx, "ns", "f").await,
+            "failed to decompress stored value",
+        );
+
+        let output = recorder.handle().render();
+        for command in ["get", "hget"] {
+            let reads = |result: &str| {
+                rendered_value(
+                    &output,
+                    &format!(
+                        r#"blobasaur_reads_total{{command="{command}",source="sqlite",result="{result}"}}"#
+                    ),
+                )
+            };
+            assert_eq!(reads("hit"), 1.0, "{command}");
+            assert_eq!(reads("error"), 1.0, "{command}");
+        }
+        assert_eq!(
+            rendered_value(&output, "blobasaur_storage_errors_total"),
+            2.0
+        );
+
+        ctx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn undecodable_queued_values_reply_with_an_error() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let cfg = zstd_cfg(&temp_dir, true);
+        // The writer never runs, so the entries stay in the inflight caches.
+        let ctx = TestContext::paused_from_cfg(temp_dir, cfg).await;
+        let pending = || Pending::Value {
+            data: Bytes::from_static(NOT_ZSTD),
+            expires_at: None,
+            token: 0,
+        };
+        ctx.state
+            .inflight_cache
+            .insert("k".to_string(), pending())
+            .await;
+        ctx.state
+            .inflight_hcache
+            .insert(ctx.state.namespaced_key("ns", "f"), pending())
+            .await;
+
+        assert_error_contains(
+            get_frame(&ctx, "k").await,
+            "failed to decompress stored value",
+        );
+        assert_error_contains(
+            hget_value(&ctx, "ns", "f").await,
+            "failed to decompress stored value",
+        );
 
         ctx.shutdown().await;
     }
