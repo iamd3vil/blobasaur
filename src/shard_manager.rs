@@ -37,6 +37,8 @@ pub enum ShardWriteOperation {
         key: String,
         data: Bytes,
         expires_at: Option<i64>,
+        /// SET ... KEEPTTL: keep a live key's expiry instead of `expires_at`.
+        keep_ttl: bool,
         responder: oneshot::Sender<Result<(), String>>,
     },
     SetAsync {
@@ -275,6 +277,72 @@ pub async fn queue_pending(
         })
         .await;
     Ok(())
+}
+
+/// Queues an async `SET ... KEEPTTL` of `key`, keeping the expiry the key
+/// has when it's queued: a queued write's if there is one, else the committed
+/// row's, read from `pool`. Both are read in the same step that records the
+/// new entry, so a SET queued or committed meanwhile can't be missed, though
+/// plain SETs don't take the key lock. The caller holds the key lock, so no
+/// EXPIRE (which isn't always in the cache) is in flight.
+///
+/// The resolved expiry is what the write commits, as for async HSETEX: if it
+/// passes before the commit, the value reads as expired before and after.
+pub async fn queue_set_keep_ttl(
+    cache: &Cache<String, Pending>,
+    sender: &ShardSender,
+    pool: &SqlitePool,
+    key: String,
+    data: Bytes,
+) -> Result<Result<(), sqlx::Error>, mpsc::error::SendError<()>> {
+    let permit = sender.reserve().await?;
+    let pending_writes = &sender.metrics.async_writes_pending;
+    let op_key = key.clone();
+    let mut read_result = Ok(());
+    let read_result_ref = &mut read_result;
+    cache
+        .entry(key)
+        .and_compute_with(|entry| async move {
+            let expires_at = match entry.map(|e| e.into_value()) {
+                Some(Pending::Value { expires_at, .. }) if !is_expired(expires_at) => expires_at,
+                // A queued DEL or an expired write: the key is missing.
+                Some(_) => None,
+                None => match live_blob_expiry(pool, &op_key).await {
+                    Ok(expires_at) => expires_at,
+                    Err(e) => {
+                        *read_result_ref = Err(e);
+                        return Op::Nop;
+                    }
+                },
+            };
+            let token = next_pending_token();
+            pending_writes.increment(1.0);
+            permit.send(ShardWriteOperation::SetAsync {
+                key: op_key,
+                data: data.clone(),
+                expires_at,
+                token,
+            });
+            Op::Put(Pending::Value {
+                data,
+                expires_at,
+                token,
+            })
+        })
+        .await;
+    Ok(read_result)
+}
+
+/// The committed expiry of `key` if it's live, else `None`.
+async fn live_blob_expiry(pool: &SqlitePool, key: &str) -> Result<Option<i64>, sqlx::Error> {
+    let row: Option<(Option<i64>,)> = sqlx::query_as(
+        "SELECT expires_at FROM blobs WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
+    )
+    .bind(key)
+    .bind(Utc::now().timestamp())
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(expires_at,)| expires_at))
 }
 
 /// Queues a sync `EXPIRE` in `async_write` mode and updates `cache` atomically
@@ -1345,6 +1413,8 @@ async fn process_batch(
                 if let ShardWriteOperation::Set { .. } = operation {
                     sync_operations.push(idx)
                 }
+                // An async KEEPTTL arrives with the expiry already resolved.
+                let keep_ttl = matches!(operation, ShardWriteOperation::Set { keep_ttl: true, .. });
 
                 let now = Utc::now().timestamp();
 
@@ -1355,9 +1425,12 @@ async fn process_batch(
                     .await
                 {
                     Ok(Some(_)) => {
-                        // Update existing record - update data, updated_at, expires_at, and version
-                        sqlx::query("UPDATE blobs SET data = ?, updated_at = ?, expires_at = ?, version = version + 1 WHERE key = ?")
+                        // Update existing record - update data, updated_at, expires_at, and version.
+                        // KEEPTTL preserves only a live key's deadline, as HSET does.
+                        sqlx::query("UPDATE blobs SET data = ?, updated_at = ?, expires_at = CASE WHEN ? AND expires_at > ? THEN expires_at ELSE ? END, version = version + 1 WHERE key = ?")
                             .bind(value)
+                            .bind(now)
+                            .bind(keep_ttl)
                             .bind(now)
                             .bind(expires_at)
                             .bind(key)
@@ -2616,6 +2689,7 @@ mod tests {
             key: "k".to_string(),
             data,
             expires_at: None,
+            keep_ttl: false,
             responder,
         };
         let value = take_value(&mut op);
@@ -3588,6 +3662,7 @@ mod tests {
                 key: key.to_string(),
                 data: Bytes::from_static(b"v"),
                 expires_at: None,
+                keep_ttl: false,
                 responder,
             };
             (op, rx)
@@ -3656,6 +3731,7 @@ mod tests {
             key: "poison".to_string(),
             data: Bytes::from_static(b"v"),
             expires_at: None,
+            keep_ttl: false,
             responder: poison_responder,
         };
 
@@ -3785,6 +3861,7 @@ mod tests {
             key: key.to_string(),
             data: Bytes::from_static(b"v"),
             expires_at: None,
+            keep_ttl: false,
             responder,
         };
         (op, rx)
@@ -3966,6 +4043,7 @@ mod tests {
                 key: "after-vacuum".to_string(),
                 data: Bytes::from_static(b"ok"),
                 expires_at: None,
+                keep_ttl: false,
                 responder: set_tx,
             })
             .await
@@ -4572,6 +4650,7 @@ mod tests {
                 key: "ok".to_string(),
                 data: Bytes::from_static(b"1"),
                 expires_at: None,
+                keep_ttl: false,
                 responder: set_tx,
             },
             ShardWriteOperation::HSet {
@@ -5133,18 +5212,21 @@ mod tests {
                 key: "small-before".into(),
                 data: Bytes::from_static(b"ok"),
                 expires_at: None,
+                keep_ttl: false,
                 responder: tx1,
             },
             ShardWriteOperation::Set {
                 key: "too-big".into(),
                 data: Bytes::from(vec![b'x'; 256 * 1024]),
                 expires_at: None,
+                keep_ttl: false,
                 responder: tx2,
             },
             ShardWriteOperation::Set {
                 key: "small-after".into(),
                 data: Bytes::from_static(b"must-not-autocommit"),
                 expires_at: None,
+                keep_ttl: false,
                 responder: tx3,
             },
             ShardWriteOperation::Expire {
@@ -5234,6 +5316,7 @@ mod tests {
                 key: "after-recovery".into(),
                 data: Bytes::from_static(b"ok"),
                 expires_at: None,
+                keep_ttl: false,
                 responder: tx_next_set,
             },
             ShardWriteOperation::HSet {
@@ -5330,6 +5413,7 @@ mod tests {
             key: "disallowed".into(),
             data: Bytes::from_static(b"v"),
             expires_at: None,
+            keep_ttl: false,
             responder: tx_bad,
         }]);
         process_batch(
@@ -5373,6 +5457,7 @@ mod tests {
             key: "allowed".into(),
             data: Bytes::from_static(b"v"),
             expires_at: None,
+            keep_ttl: false,
             responder: tx_ok,
         }]);
         process_batch(

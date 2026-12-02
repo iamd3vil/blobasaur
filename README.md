@@ -61,7 +61,7 @@ Blobasaur is a high-performance, sharded blob storage server written in Rust. It
 - **🗜️ Storage Compression**: Configurable compression with multiple algorithms (Gzip, Zstd, Lz4, Brotli)
 - **📊 Namespacing**: Hash-based namespacing using `HGET`/`HSET` commands for logical data organization
 - **🏷️ Metadata Tracking**: Automatic tracking of creation time, update time, expiration, and version numbers
-- **⏰ TTL Support**: Redis-compatible key expiration with `SET EX/PX`, `TTL`, and `EXPIRE` commands plus automatic background cleanup
+- **⏰ TTL Support**: Redis-compatible key expiration with `SET EX/PX/EXAT/KEEPTTL`, `TTL`, and `EXPIRE` commands plus automatic background cleanup
 - **🌐 Redis Cluster Support**: Full cluster protocol support with automatic node discovery and client redirection
 - **⚙️ Highly Configurable**: Flexible configuration for shards, compression, batching, and performance tuning
 
@@ -307,7 +307,7 @@ level = 1
 
 Blobasaur implements core Redis commands for blob operations:
 
-- **`SET key value [EX seconds] [PX milliseconds]`**: Store or replace a blob with optional TTL
+- **`SET key value [EX seconds | PX milliseconds | EXAT unix-time-seconds | KEEPTTL]`**: Store or replace a blob with optional TTL. Without an option, SET clears any TTL the key had; `KEEPTTL` keeps it instead.
   ```bash
   # Basic SET
   redis-cli SET mykey "Hello, World!"
@@ -317,6 +317,12 @@ Blobasaur implements core Redis commands for blob operations:
 
   # SET with TTL in milliseconds
   redis-cli SET mykey "Hello, World!" PX 30000
+
+  # Expire at a Unix time
+  redis-cli SET mykey "Hello, World!" EXAT 1767225600
+
+  # Replace the value but keep the current TTL
+  redis-cli SET mykey "Updated" KEEPTTL
   ```
 
 - **`GET key`**: Retrieve a blob (excludes expired keys)
@@ -612,7 +618,7 @@ CREATE TABLE blobs (
 ### TTL and Key Expiration
 
 **Features:**
-- **Redis-Compatible TTL**: Full support for `SET EX/PX`, `TTL`, and `EXPIRE` commands
+- **Redis-Compatible TTL**: Full support for `SET EX/PX/EXAT/KEEPTTL`, `TTL`, and `EXPIRE` commands
 - **Automatic Expiry**: Expired keys and hash fields count as missing for reads (`GET`, `EXISTS`, `TTL`, `HGET`, `HEXISTS`) and for writes (`EXPIRE`, `DEL`, `HSET`, `HSETEX`, `HDEL`, `HEXPIRE`), even before cleanup removes them
 - **Background Cleanup**: Per-shard cleanup tasks run every 60 seconds (`cleanup_interval_secs`) to remove expired keys
 - **Efficient Storage**: Uses indexed `expires_at` timestamps for fast expiry queries

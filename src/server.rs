@@ -2,6 +2,7 @@ use crate::AppState;
 use crate::cluster::ClusterManager;
 use crate::config::Cfg;
 use crate::metrics::Timer;
+use crate::redis::protocol::ExpireOption;
 use crate::redis::{
     HExpireCondition, ParseError, RedisCommand, VacuumCommandMode, VacuumShardTarget,
     decode_request, parse_command, serialize_frame,
@@ -431,13 +432,13 @@ async fn handle_redis_command_inner(
         RedisCommand::Set {
             key,
             value,
-            ttl_seconds,
+            expire_option,
         } => {
             if let Err(response) = check_key_route(state, &key).await {
                 stream.write_all(&serialize_frame(&response)).await?;
                 return Ok(());
             }
-            handle_set(stream, state, key, value, ttl_seconds).await?;
+            handle_set(stream, state, key, value, expire_option).await?;
         }
         RedisCommand::Del { keys } => {
             handle_del_multiple(stream, state, keys).await?;
@@ -688,7 +689,7 @@ async fn handle_set(
     state: &Arc<AppState>,
     key: String,
     value: Bytes,
-    ttl_seconds: Option<u64>,
+    expire_option: Option<ExpireOption>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let shard_index = state.get_shard(&key);
     let sender = &state.shard_senders[shard_index];
@@ -696,48 +697,82 @@ async fn handle_set(
     let value_len = value.len() as f64;
     let value = compress_if_enabled(state, value).await?;
     let stored_len = value.len() as f64;
+    let keep_ttl = expire_option == Some(ExpireOption::KeepTtl);
 
     // Check if async_write is enabled
     if state.cfg.async_write.unwrap_or(false) {
-        // Calculate expires_at timestamp if TTL is provided
-        let expires_at = ttl_seconds.map(|ttl| expiry_in(ttl as i64));
-
         // Async mode: respond immediately after queueing. The inflight cache
         // serves the value until it commits.
-        let token = shard_manager::next_pending_token();
-        let operation = ShardWriteOperation::SetAsync {
-            key: key.clone(),
-            data: value.clone(),
-            expires_at,
-            token,
-        };
-        let pending = Pending::Value {
-            data: value,
-            expires_at,
-            token,
+        let queued = if keep_ttl {
+            // Held until the write is queued, so no EXPIRE (which isn't
+            // always in the inflight cache) is in flight while the expiry is
+            // resolved. Plain SETs don't take it; queue_set_keep_ttl covers them.
+            let _guard = state.key_locks.lock_keys(&[key.as_str()]).await;
+            let pool = &state.check_db_pools[shard_index];
+            match shard_manager::queue_set_keep_ttl(
+                &state.inflight_cache,
+                sender,
+                pool,
+                key.clone(),
+                value,
+            )
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => {
+                    tracing::error!("Failed to read KEEPTTL expiry for key {}: {}", key, e);
+                    Err(BytesFrame::Error("ERR database error".into()))
+                }
+                Err(_) => {
+                    tracing::error!(
+                        "Failed to send ASYNC SET operation to shard {}",
+                        shard_index
+                    );
+                    Err(BytesFrame::Error("ERR internal error".into()))
+                }
+            }
+        } else {
+            let expires_at = option_expires_at(expire_option);
+            let token = shard_manager::next_pending_token();
+            let operation = ShardWriteOperation::SetAsync {
+                key: key.clone(),
+                data: value.clone(),
+                expires_at,
+                token,
+            };
+            let pending = Pending::Value {
+                data: value,
+                expires_at,
+                token,
+            };
+            shard_manager::queue_pending(&state.inflight_cache, sender, key, pending, operation)
+                .await
+                .map_err(|_| {
+                    tracing::error!(
+                        "Failed to send ASYNC SET operation to shard {}",
+                        shard_index
+                    );
+                    BytesFrame::Error("ERR internal error".into())
+                })
         };
 
-        if shard_manager::queue_pending(&state.inflight_cache, sender, key, pending, operation)
-            .await
-            .is_err()
-        {
-            tracing::error!(
-                "Failed to send ASYNC SET operation to shard {}",
-                shard_index
-            );
-            let response = BytesFrame::Error("ERR internal error".into());
-            stream.write_all(&serialize_frame(&response)).await?;
-            state.metrics.record_error("storage");
-        } else {
-            state.metrics.value_size_set_bytes.record(value_len);
-            state.metrics.stored_value_size_set_bytes.record(stored_len);
-            let response = BytesFrame::SimpleString("OK".into());
-            stream.write_all(&serialize_frame(&response)).await?;
-            state.metrics.record_storage_operation();
+        match queued {
+            Ok(()) => {
+                state.metrics.value_size_set_bytes.record(value_len);
+                state.metrics.stored_value_size_set_bytes.record(stored_len);
+                let response = BytesFrame::SimpleString("OK".into());
+                stream.write_all(&serialize_frame(&response)).await?;
+                state.metrics.record_storage_operation();
+            }
+            Err(response) => {
+                stream.write_all(&serialize_frame(&response)).await?;
+                state.metrics.record_error("storage");
+            }
         }
     } else {
-        // Calculate expires_at timestamp if TTL is provided
-        let expires_at = ttl_seconds.map(|ttl| expiry_in(ttl as i64));
+        // Calculate expires_at timestamp if TTL is provided. The writer
+        // resolves KEEPTTL against the row when it commits.
+        let expires_at = option_expires_at(expire_option);
 
         // Sync mode: wait for completion
         let (responder_tx, responder_rx) = oneshot::channel();
@@ -746,6 +781,7 @@ async fn handle_set(
             key,
             data: value,
             expires_at,
+            keep_ttl,
             responder: responder_tx,
         };
 
@@ -1473,8 +1509,6 @@ async fn hsetex_reply(
     expire_option: Option<crate::redis::protocol::ExpireOption>,
     fields: Vec<(String, Bytes)>,
 ) -> Result<BytesFrame, Box<dyn std::error::Error>> {
-    use crate::redis::protocol::ExpireOption;
-
     // Route every field before locking or checking FNX/FXX, so a redirect or
     // unserved slot leaves the hash untouched and isn't masked by another field.
     for (field_key, _) in &fields {
@@ -1496,14 +1530,7 @@ async fn hsetex_reply(
     // Resolved only now, so time spent waiting for the locks doesn't shorten
     // a relative TTL.
     let keep_ttl = expire_option == Some(ExpireOption::KeepTtl);
-    let expires_at = match expire_option {
-        Some(ExpireOption::Ex(seconds)) => Some(expiry_in(seconds as i64)),
-        // Round up like SET PX (the parser has range-checked it).
-        Some(ExpireOption::Px(millis)) => Some(expiry_in(millis.div_ceil(1000) as i64)),
-        Some(ExpireOption::ExAt(timestamp)) => Some(timestamp),
-        Some(ExpireOption::PxAt(timestamp)) => Some(pxat_secs(timestamp)),
-        Some(ExpireOption::KeepTtl) | None => None,
-    };
+    let expires_at = option_expires_at(expire_option);
 
     // Check every field before writing any, so a failed FNX/FXX condition
     // leaves the hash untouched.
@@ -1942,6 +1969,19 @@ fn expiry_from(now: chrono::DateTime<chrono::Utc>, seconds: i64) -> i64 {
 
 fn expiry_in(seconds: i64) -> i64 {
     expiry_from(chrono::Utc::now(), seconds)
+}
+
+/// The expiry an EX/PX/EXAT/PXAT option sets, resolved now; `None` for
+/// KEEPTTL or no option.
+fn option_expires_at(option: Option<ExpireOption>) -> Option<i64> {
+    match option {
+        Some(ExpireOption::Ex(seconds)) => Some(expiry_in(seconds as i64)),
+        // Rounded up (the parser has range-checked it).
+        Some(ExpireOption::Px(millis)) => Some(expiry_in(millis.div_ceil(1000) as i64)),
+        Some(ExpireOption::ExAt(timestamp)) => Some(timestamp),
+        Some(ExpireOption::PxAt(timestamp)) => Some(pxat_secs(timestamp)),
+        Some(ExpireOption::KeepTtl) | None => None,
+    }
 }
 
 /// A Unix time in milliseconds as a whole-second expiry, rounded up so the
@@ -3885,6 +3925,7 @@ mod tests {
                 key: "dedicated-writer".to_string(),
                 data: Bytes::from_static(b"value"),
                 expires_at: None,
+                keep_ttl: false,
                 responder,
             })
             .await
@@ -5708,6 +5749,263 @@ mod tests {
         ctx.shutdown().await;
     }
 
+    async fn ttl_of(ctx: &TestContext, key: &str) -> i64 {
+        // Read once any queued async write has committed, so this checks
+        // what was stored.
+        wait_for_commit(&ctx.state.inflight_cache, key).await;
+        match run_request(ctx, &["TTL", key]).await {
+            BytesFrame::Integer(ttl) => ttl,
+            other => panic!("Expected integer TTL, got {other:?}"),
+        }
+    }
+
+    async fn stored_expiry(ctx: &TestContext, key: &str) -> Option<i64> {
+        wait_for_commit(&ctx.state.inflight_cache, key).await;
+        let (expires_at,): (Option<i64>,) =
+            sqlx::query_as("SELECT expires_at FROM blobs WHERE key = ?")
+                .bind(key)
+                .fetch_one(&ctx.state.db_pools[ctx.state.get_shard(key)])
+                .await
+                .unwrap();
+        expires_at
+    }
+
+    /// A Unix time `seconds` from now, as a request argument.
+    fn unix_in(seconds: i64) -> String {
+        (chrono::Utc::now().timestamp() + seconds).to_string()
+    }
+
+    // Each reply and TTL here was checked against Redis 8.12.0.
+    #[tokio::test]
+    async fn set_exat_and_keepttl_match_redis() {
+        for async_write in [false, true] {
+            let ctx = TestContext::new(async_write).await;
+            let set = |parts: &'static [&'static str]| run_request(&ctx, parts);
+            let at = unix_in(100);
+            assert_simple_string(
+                run_request(&ctx, &["SET", "a", "v", "EXAT", &at]).await,
+                "OK",
+            );
+            assert!((99..=100).contains(&ttl_of(&ctx, "a").await));
+            assert_simple_string(set(&["SET", "a", "w", "KEEPTTL"]).await, "OK");
+            assert!((99..=100).contains(&ttl_of(&ctx, "a").await));
+            assert_bulk_string(set(&["GET", "a"]).await, b"w");
+            // A SET without an expiry option still clears it.
+            assert_simple_string(set(&["SET", "a", "x"]).await, "OK");
+            assert_eq!(ttl_of(&ctx, "a").await, -1);
+
+            // KEEPTTL on a missing key sets no expiry.
+            assert_simple_string(set(&["SET", "b", "v", "KEEPTTL"]).await, "OK");
+            assert_eq!(ttl_of(&ctx, "b").await, -1);
+            assert_bulk_string(set(&["GET", "b"]).await, b"v");
+
+            // EXAT replaces an earlier EX.
+            assert_simple_string(set(&["SET", "c", "v", "EX", "100"]).await, "OK");
+            let at = unix_in(50);
+            assert_simple_string(
+                run_request(&ctx, &["SET", "c", "w", "EXAT", &at]).await,
+                "OK",
+            );
+            assert!((49..=50).contains(&ttl_of(&ctx, "c").await));
+
+            // An EXAT in the past is accepted and leaves no key.
+            let at = unix_in(-10);
+            assert_simple_string(
+                run_request(&ctx, &["SET", "p", "v", "EXAT", &at]).await,
+                "OK",
+            );
+            assert_null(set(&["GET", "p"]).await);
+            assert_integer_response(set(&["EXISTS", "p"]).await, 0);
+            assert_eq!(ttl_of(&ctx, "p").await, -2);
+            assert_simple_string(set(&["SET", "q", "v", "EXAT", "1"]).await, "OK");
+            assert_null(set(&["GET", "q"]).await);
+
+            // EXPIRE 0 deletes the key, so there's no expiry left to keep.
+            assert_simple_string(set(&["SET", "e", "v", "EX", "100"]).await, "OK");
+            assert_integer_response(set(&["EXPIRE", "e", "0"]).await, 1);
+            assert_simple_string(set(&["SET", "e", "w", "KEEPTTL"]).await, "OK");
+            assert_eq!(ttl_of(&ctx, "e").await, -1);
+            assert_bulk_string(set(&["GET", "e"]).await, b"w");
+
+            // Nor on a key whose expiry has passed.
+            assert_simple_string(set(&["SET", "g", "v", "EX", "100"]).await, "OK");
+            wait_for_commit(&ctx.state.inflight_cache, "g").await;
+            set_expires_at(&ctx, "blobs", "g", past()).await;
+            assert_simple_string(set(&["SET", "g", "w", "KEEPTTL"]).await, "OK");
+            assert_eq!(ttl_of(&ctx, "g").await, -1);
+            assert_bulk_string(set(&["GET", "g"]).await, b"w");
+            ctx.shutdown().await;
+        }
+    }
+
+    /// Async KEEPTTL keeps the expiry of the last write to the key: a queued
+    /// one if there is one, else the committed row's.
+    #[tokio::test]
+    async fn async_keepttl_keeps_the_expiry_of_the_latest_write() {
+        let mut ctx = TestContext::new_paused(true).await;
+        let queued_expiry = |key: &'static str| {
+            let cache = ctx.state.inflight_cache.clone();
+            async move {
+                match cache.get(key).await {
+                    Some(Pending::Value { expires_at, .. }) => expires_at,
+                    other => panic!("{key}: expected a queued value, got {other:?}"),
+                }
+            }
+        };
+        let far = chrono::Utc::now().timestamp() + 1000;
+        sqlx::query(
+            "INSERT INTO blobs (key, data, created_at, updated_at, expires_at)
+             VALUES ('db', 'v', 0, 0, ?), ('n', 'v', 0, 0, ?)",
+        )
+        .bind(far)
+        .bind(far)
+        .execute(&ctx.state.write_db_pools[0])
+        .await
+        .unwrap();
+
+        // Only committed: the row's expiry.
+        assert_simple_string(
+            run_request(&ctx, &["SET", "db", "w", "KEEPTTL"]).await,
+            "OK",
+        );
+        assert_eq!(queued_expiry("db").await, Some(far));
+
+        // A queued write's expiry wins over the row's, even when it has none.
+        assert_simple_string(run_request(&ctx, &["SET", "n", "v2"]).await, "OK");
+        assert_simple_string(run_request(&ctx, &["SET", "n", "w", "KEEPTTL"]).await, "OK");
+        assert_eq!(queued_expiry("n").await, None);
+
+        assert_simple_string(
+            run_request(&ctx, &["SET", "q", "v", "EX", "100"]).await,
+            "OK",
+        );
+        let queued = queued_expiry("q").await;
+        assert!(queued.is_some());
+        assert_simple_string(run_request(&ctx, &["SET", "q", "w", "KEEPTTL"]).await, "OK");
+        assert_eq!(queued_expiry("q").await, queued);
+        assert_bulk_string(run_request(&ctx, &["GET", "q"]).await, b"w");
+
+        // A queued DEL, or a queued write that has expired, leaves no key.
+        assert_simple_string(
+            run_request(&ctx, &["SET", "d", "v", "EX", "100"]).await,
+            "OK",
+        );
+        assert_integer_response(run_request(&ctx, &["DEL", "d"]).await, 1);
+        assert_simple_string(run_request(&ctx, &["SET", "d", "w", "KEEPTTL"]).await, "OK");
+        assert_eq!(queued_expiry("d").await, None);
+        ctx.state
+            .inflight_cache
+            .insert(
+                "x".into(),
+                Pending::Value {
+                    data: v(b"old"),
+                    expires_at: Some(past()),
+                    token: shard_manager::next_pending_token(),
+                },
+            )
+            .await;
+        assert_simple_string(run_request(&ctx, &["SET", "x", "w", "KEEPTTL"]).await, "OK");
+        assert_eq!(queued_expiry("x").await, None);
+
+        // The writes commit the expiry they advertised.
+        ctx.resume();
+        for (key, expiry) in [
+            ("db", Some(far)),
+            ("n", None),
+            ("q", queued),
+            ("d", None),
+            ("x", None),
+        ] {
+            assert_eq!(stored_expiry(&ctx, key).await, expiry, "{key}");
+            assert_bulk_string(run_request(&ctx, &["GET", key]).await, b"w");
+        }
+        ctx.shutdown().await;
+    }
+
+    /// A queued EXPIRE isn't always in the inflight cache, so an async
+    /// KEEPTTL must wait for it on the key lock instead of reading around it.
+    #[tokio::test]
+    async fn async_keepttl_waits_for_an_expire_in_flight() {
+        use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+        use std::str::FromStr;
+
+        let ctx = TestContext::new(true).await;
+        sqlx::query(
+            "INSERT INTO blobs (key, data, created_at, updated_at, expires_at) VALUES ('k', 'v', 0, 0, ?)",
+        )
+        .bind(chrono::Utc::now().timestamp() + 1000)
+        .execute(&ctx.state.write_db_pools[0])
+        .await
+        .unwrap();
+
+        // Hold the shard's write lock so the EXPIRE stays uncommitted for a while.
+        let db = format!("sqlite:{}/shard_0.db", ctx.state.cfg.data_dir);
+        let mut blocker =
+            SqliteConnection::connect_with(&SqliteConnectOptions::from_str(&db).unwrap())
+                .await
+                .unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut blocker)
+            .await
+            .unwrap();
+
+        let expire = run_request(&ctx, &["EXPIRE", "k", "50"]);
+        let keep = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            run_request(&ctx, &["SET", "k", "w", "KEEPTTL"]).await
+        };
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            sqlx::query("ROLLBACK").execute(&mut blocker).await.unwrap();
+        };
+        let (expire, keep, ()) = tokio::join!(expire, keep, release);
+        assert_integer_response(expire, 1);
+        assert_simple_string(keep, "OK");
+
+        let ttl = stored_expiry(&ctx, "k").await.unwrap() - chrono::Utc::now().timestamp();
+        assert!((48..=51).contains(&ttl), "kept a TTL of {ttl}");
+        assert_bulk_string(run_request(&ctx, &["GET", "k"]).await, b"w");
+        ctx.shutdown().await;
+    }
+
+    /// A plain SET doesn't take the key lock, so it can race a KEEPTTL.
+    /// Either order ends with the plain SET's expiry: it's either the last
+    /// write, or the one KEEPTTL kept. Keeping the expiry it replaced would
+    /// mean KEEPTTL missed it.
+    #[tokio::test]
+    async fn concurrent_set_and_keepttl_never_keep_a_replaced_expiry() {
+        for async_write in [false, true] {
+            let ctx = TestContext::new(async_write).await;
+            for round in 0..ROUNDS {
+                let key = format!("k{round}");
+                let frame = run_request(&ctx, &["SET", &key, "old", "EX", "1000"]).await;
+                assert_simple_string(frame, "OK");
+                wait_for_commit(&ctx.state.inflight_cache, &key).await;
+
+                let (plain, keep) = (
+                    ["SET", &key, "plain", "EX", "500"],
+                    ["SET", &key, "keep", "KEEPTTL"],
+                );
+                let (plain, keep) = (run_request(&ctx, &plain), run_request(&ctx, &keep));
+                let (plain, keep) = if round % 2 == 0 {
+                    tokio::join!(plain, keep)
+                } else {
+                    let (keep, plain) = tokio::join!(keep, plain);
+                    (plain, keep)
+                };
+                assert_simple_string(plain, "OK");
+                assert_simple_string(keep, "OK");
+
+                let ttl = stored_expiry(&ctx, &key).await.unwrap() - chrono::Utc::now().timestamp();
+                assert!(
+                    (498..=501).contains(&ttl),
+                    "async_write={async_write} round {round}: kept a TTL of {ttl}"
+                );
+            }
+            ctx.shutdown().await;
+        }
+    }
+
     #[tokio::test]
     async fn hexpire_miss_does_not_create_namespace_table() {
         let ctx = TestContext::new(false).await;
@@ -6070,7 +6368,7 @@ mod tests {
                     &state,
                     "new".to_string(),
                     Bytes::from_static(b"v"),
-                    Some(100),
+                    Some(ExpireOption::Ex(100)),
                 )
                 .await
             })
