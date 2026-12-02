@@ -15,7 +15,7 @@ const MAX_HEADER_LEN: usize = 32;
 pub type RespValue = BytesFrame;
 
 /// Expiration options for commands
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ExpireOption {
     Ex(u64),   // seconds
     Px(u64),   // milliseconds
@@ -58,7 +58,8 @@ pub enum RedisCommand {
     Set {
         key: String,
         value: Bytes,
-        ttl_seconds: Option<u64>,
+        /// EX, PX, EXAT or KEEPTTL; SET never parses PXAT.
+        expire_option: Option<ExpireOption>,
     },
     Del {
         keys: Vec<String>,
@@ -334,45 +335,74 @@ fn parse_command_array(elements: Vec<BytesFrame>) -> Result<RedisCommand, ParseE
             Ok(RedisCommand::Get { key })
         }
         "SET" => {
-            if elements.len() < 3 || elements.len() > 5 {
+            if elements.len() < 3 {
                 return Err(ParseError::Invalid(
-                    "SET requires 2-4 arguments".to_string(),
+                    "wrong number of arguments for 'set' command".to_string(),
                 ));
             }
             let key = extract_string(&elements[1])?;
             let value = extract_bytes(&elements[2])?;
 
-            let mut ttl_seconds = None;
+            // The option and its value, checked after the loop: as in Redis,
+            // a syntax error wins over a bad expire time.
+            let mut expiry: Option<(String, Option<&BytesFrame>)> = None;
 
-            // Parse optional TTL arguments (EX seconds or PX milliseconds)
             let mut i = 3;
             while i < elements.len() {
                 let option = extract_string(&elements[i])?.to_uppercase();
-                match option.as_str() {
-                    "EX" | "PX" => {
+                let value = match option.as_str() {
+                    "EX" | "PX" | "EXAT" => {
                         if i + 1 >= elements.len() {
                             return Err(ParseError::Invalid(format!("{option} requires a value")));
                         }
-                        let ttl = redis_integer(&elements[i + 1])?;
-                        if ttl <= 0 {
-                            return Err(invalid_expire_time("set"));
-                        }
-                        ttl_seconds = Some(ttl_secs(ttl as u64, option == "PX", "set")?);
-                        i += 2;
+                        Some(&elements[i + 1])
                     }
+                    "KEEPTTL" => None,
                     _ => {
                         return Err(ParseError::Invalid(format!(
                             "Unknown SET option: {}",
                             option
                         )));
                     }
+                };
+                // Repeating an option is fine and the last value wins;
+                // combining two different ones is not.
+                if expiry.as_ref().is_some_and(|(prev, _)| *prev != option) {
+                    return Err(syntax_error());
                 }
+                i += if value.is_some() { 2 } else { 1 };
+                expiry = Some((option, value));
             }
+
+            let expire_option = match expiry {
+                None => None,
+                Some((_, None)) => Some(ExpireOption::KeepTtl),
+                Some((option, Some(value))) => {
+                    let time = redis_integer(value)?;
+                    if time <= 0 {
+                        return Err(invalid_expire_time("set"));
+                    }
+                    Some(match option.as_str() {
+                        "EX" => ExpireOption::Ex(ttl_secs(time as u64, false, "set")?),
+                        "PX" => {
+                            ttl_secs(time as u64, true, "set")?;
+                            ExpireOption::Px(time as u64)
+                        }
+                        _ => {
+                            // A Unix time, with the same bound as EX.
+                            if time as u64 > MAX_TTL_SECS {
+                                return Err(invalid_expire_time("set"));
+                            }
+                            ExpireOption::ExAt(time)
+                        }
+                    })
+                }
+            };
 
             Ok(RedisCommand::Set {
                 key,
                 value,
-                ttl_seconds,
+                expire_option,
             })
         }
         "DEL" => {
@@ -933,6 +963,10 @@ fn invalid_expire_time(command: &str) -> ParseError {
     ParseError::Invalid(format!("invalid expire time in '{}' command", command))
 }
 
+fn syntax_error() -> ParseError {
+    ParseError::Invalid("syntax error".to_string())
+}
+
 fn unknown_argument(arg: &str) -> ParseError {
     ParseError::Invalid(format!("unknown argument: {}", arg))
 }
@@ -1203,15 +1237,20 @@ mod tests {
     }
 
     #[test]
-    fn set_ttls_round_up_and_reject_zero_or_out_of_range() {
+    fn set_ttls_reject_zero_or_out_of_range() {
         let ttl = |parts: &[&str]| match parse(parts).unwrap() {
-            RedisCommand::Set { ttl_seconds, .. } => ttl_seconds,
+            RedisCommand::Set { expire_option, .. } => expire_option,
             other => panic!("unexpected {other:?}"),
         };
-        assert_eq!(ttl(&["SET", "k", "v", "EX", "10"]), Some(10));
-        assert_eq!(ttl(&["SET", "k", "v", "PX", "500"]), Some(1));
-        assert_eq!(ttl(&["SET", "k", "v", "PX", "1500"]), Some(2));
-        assert_eq!(ttl(&["SET", "k", "v", "PX", "2000"]), Some(2));
+        assert_eq!(
+            ttl(&["SET", "k", "v", "EX", "10"]),
+            Some(ExpireOption::Ex(10))
+        );
+        // The server rounds PX up to whole seconds, as for HSETEX.
+        assert_eq!(
+            ttl(&["SET", "k", "v", "PX", "500"]),
+            Some(ExpireOption::Px(500))
+        );
 
         let too_big = (MAX_TTL_SECS + 1).to_string();
         for (option, value) in [("EX", "0"), ("PX", "0"), ("EX", too_big.as_str())] {
@@ -1312,7 +1351,7 @@ mod tests {
             RedisCommand::Set {
                 key: "mykey".to_string(),
                 value: Bytes::from_static(b"hello world"),
-                ttl_seconds: None
+                expire_option: None
             }
         );
     }
@@ -1328,7 +1367,7 @@ mod tests {
             RedisCommand::Set {
                 key: "mykey".to_string(),
                 value: Bytes::from_static(b"hello world"),
-                ttl_seconds: Some(60)
+                expire_option: Some(ExpireOption::Ex(60))
             }
         );
     }
@@ -1344,7 +1383,7 @@ mod tests {
             RedisCommand::Set {
                 key: "mykey".to_string(),
                 value: Bytes::from_static(b"hello world"),
-                ttl_seconds: Some(60)
+                expire_option: Some(ExpireOption::Px(60000))
             }
         );
     }
@@ -1437,6 +1476,74 @@ mod tests {
                 .to_string()
                 .contains("Unknown SET option: XX")
         );
+    }
+
+    #[test]
+    fn set_parses_exat_and_keepttl() {
+        let expiry = |parts: &[&str]| match parse(parts).unwrap() {
+            RedisCommand::Set {
+                key,
+                value,
+                expire_option,
+            } => {
+                assert_eq!((key.as_str(), value.as_ref()), ("k", &b"v"[..]));
+                expire_option
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        use ExpireOption::{Ex, ExAt, KeepTtl};
+        assert_eq!(
+            expiry(&["SET", "k", "v", "EXAT", "1700000000"]),
+            Some(ExAt(1700000000))
+        );
+        assert_eq!(expiry(&["SET", "k", "v", "exat", "1"]), Some(ExAt(1)));
+        assert_eq!(expiry(&["SET", "k", "v", "KEEPTTL"]), Some(KeepTtl));
+        assert_eq!(expiry(&["SET", "k", "v", "keepttl"]), Some(KeepTtl));
+        // Like Redis, the same option may repeat and its last value wins.
+        assert_eq!(
+            expiry(&["SET", "k", "v", "KEEPTTL", "KEEPTTL"]),
+            Some(KeepTtl)
+        );
+        assert_eq!(
+            expiry(&["SET", "k", "v", "EXAT", "1", "EXAT", "2"]),
+            Some(ExAt(2))
+        );
+        assert_eq!(
+            expiry(&["SET", "k", "v", "EX", "10", "EX", "20"]),
+            Some(Ex(20))
+        );
+
+        // EXAT has the same bound as EX, and a time in the past is fine.
+        let max = MAX_TTL_SECS.to_string();
+        assert_eq!(
+            expiry(&["SET", "k", "v", "EXAT", &max]),
+            Some(ExAt(MAX_TTL_SECS as i64))
+        );
+        let too_big = (MAX_TTL_SECS + 1).to_string();
+        for time in ["0", "-5", too_big.as_str(), "9223372036854775807"] {
+            assert_parse_error(&["SET", "k", "v", "EXAT", time], "invalid expire time");
+        }
+        assert_parse_error(&["SET", "k", "v", "EXAT", "abc"], "not an integer");
+        assert_parse_error(&["SET", "k", "v", "EXAT"], "EXAT requires a value");
+        assert_parse_error(&["SET", "k", "v", "PXAT", "1"], "Unknown SET option: PXAT");
+    }
+
+    #[test]
+    fn set_rejects_combined_expiry_options() {
+        for parts in [
+            ["SET", "k", "v", "EX", "10", "KEEPTTL"].as_slice(),
+            &["SET", "k", "v", "KEEPTTL", "EX", "10"],
+            &["SET", "k", "v", "EXAT", "1700000000", "EX", "10"],
+            &["SET", "k", "v", "EXAT", "1700000000", "KEEPTTL"],
+            &["SET", "k", "v", "EXAT", "1700000000", "PX", "100"],
+            &["SET", "k", "v", "EX", "10", "PX", "100"],
+            // As in Redis, a syntax error wins over a bad expire time.
+            &["SET", "k", "v", "EXAT", "0", "KEEPTTL"],
+            &["SET", "k", "v", "KEEPTTL", "EXAT", "0"],
+        ] {
+            assert_parse_error(parts, "syntax error");
+        }
+        assert_parse_error(&["SET", "k"], "wrong number of arguments for 'set' command");
     }
 
     #[test]
