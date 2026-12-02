@@ -794,6 +794,19 @@ async fn handle_del_multiple(
 
 /// DEL's reply. Like every command that takes key locks, it releases them
 /// before the reply is written, so a client slow to read can't hold them.
+/// Waits for every sync write a command already sent, in send order, pairing
+/// each reply with its context. A command must settle them all before it
+/// replies, even with an error, so its locks outlive every write it started.
+async fn settle<C, T>(
+    pending: Vec<(C, oneshot::Receiver<T>)>,
+) -> Vec<(C, Result<T, oneshot::error::RecvError>)> {
+    let mut settled = Vec::with_capacity(pending.len());
+    for (context, responder_rx) in pending {
+        settled.push((context, responder_rx.await));
+    }
+    settled
+}
+
 async fn del_reply(state: &Arc<AppState>, mut keys: Vec<String>) -> BytesFrame {
     // Route every key before deleting any, so a redirect or unserved slot leaves them all.
     for key in &keys {
@@ -811,6 +824,9 @@ async fn del_reply(state: &Arc<AppState>, mut keys: Vec<String>) -> BytesFrame {
     let _guards = state.key_locks.lock_keys(&key_refs).await;
 
     let mut deleted_count = 0;
+    // Sync deletes are all sent before any is awaited, so they share writer
+    // batches instead of committing (and waiting out batch_timeout_ms) one by one.
+    let mut pending_deletes = Vec::new();
     for key in keys {
         let shard_index = state.get_shard(&key);
         let pool = &state.check_db_pools[shard_index];
@@ -835,6 +851,7 @@ async fn del_reply(state: &Arc<AppState>, mut keys: Vec<String>) -> BytesFrame {
                     Ok(row) => row.is_some(),
                     Err(e) => {
                         tracing::error!("Failed to check DEL existence for key {}: {}", key, e);
+                        settle(pending_deletes).await;
                         return BytesFrame::Error("ERR database error".into());
                     }
                 },
@@ -877,20 +894,30 @@ async fn del_reply(state: &Arc<AppState>, mut keys: Vec<String>) -> BytesFrame {
 
             if sender.send(operation).await.is_err() {
                 tracing::error!("Failed to send DELETE operation to shard {}", shard_index);
+                settle(pending_deletes).await;
                 return BytesFrame::Error("ERR internal error".into());
             }
-            match responder_rx.await {
-                Ok(Ok(())) => deleted_count += 1,
-                Ok(Err(e)) => {
-                    tracing::error!("Shard writer failed for DELETE: {}", e);
-                    return BytesFrame::Error("ERR database error".into());
-                }
-                Err(_) => {
-                    tracing::error!("Shard writer task cancelled or panicked for DELETE");
-                    return BytesFrame::Error("ERR internal error".into());
-                }
+            pending_deletes.push(((), responder_rx));
+        }
+    }
+
+    // Settle every delete before replying, then report the first failure.
+    let mut first_error = None;
+    for ((), result) in settle(pending_deletes).await {
+        match result {
+            Ok(Ok(())) => deleted_count += 1,
+            Ok(Err(e)) => {
+                tracing::error!("Shard writer failed for DELETE: {}", e);
+                first_error.get_or_insert("ERR database error");
+            }
+            Err(_) => {
+                tracing::error!("Shard writer task cancelled or panicked for DELETE");
+                first_error.get_or_insert("ERR internal error");
             }
         }
+    }
+    if let Some(error) = first_error {
+        return BytesFrame::Error(error.into());
     }
 
     BytesFrame::Integer(deleted_count)
@@ -1520,12 +1547,25 @@ async fn hsetex_reply(
     }
 
     // A field repeated in one command is written in order, so the last value wins.
+    // Sync writes are all sent before any is awaited, so they share writer
+    // batches instead of committing (and waiting out batch_timeout_ms) one by one.
+    let mut pending_writes = Vec::new();
     for (field_key, field_value, shard_index) in checked {
         let value_len = field_value.len() as f64;
         let sender = &state.shard_senders[shard_index];
 
         // Compress data if storage compression is enabled
-        let compressed_value = compress_if_enabled(state, field_value).await?;
+        // The boxed error isn't Send, so keep only its message across the await.
+        let compressed_value = match compress_if_enabled(state, field_value)
+            .await
+            .map_err(|e| e.to_string())
+        {
+            Ok(value) => value,
+            Err(message) => {
+                settle(pending_writes).await;
+                return Err(message.into());
+            }
+        };
         let stored_len = compressed_value.len() as f64;
 
         if state.cfg.async_write.unwrap_or(false) {
@@ -1592,6 +1632,11 @@ async fn hsetex_reply(
                 );
                 return Ok(BytesFrame::Error("ERR internal error".into()));
             }
+            state.metrics.value_size_hset_bytes.record(value_len);
+            state
+                .metrics
+                .stored_value_size_hset_bytes
+                .record(stored_len);
         } else {
             // Sync mode: wait for completion
             let (responder_tx, responder_rx) = oneshot::channel();
@@ -1616,27 +1661,37 @@ async fn hsetex_reply(
 
             if sender.send(operation).await.is_err() {
                 tracing::error!("Failed to send HSETEX operation to shard {}", shard_index);
+                settle(pending_writes).await;
                 return Ok(BytesFrame::Error("ERR internal error".into()));
             }
+            // Sizes are recorded once the write commits, so failures don't count.
+            pending_writes.push(((value_len, stored_len), responder_rx));
+        }
+    }
 
-            match responder_rx.await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::error!("Shard writer failed for HSETEX: {}", e);
-                    return Ok(BytesFrame::Error("ERR database error".into()));
-                }
-                Err(_) => {
-                    tracing::error!("Shard writer task cancelled or panicked for HSETEX");
-                    return Ok(BytesFrame::Error("ERR internal error".into()));
-                }
+    // Settle every write before replying, then report the first failure.
+    let mut first_error = None;
+    for ((value_len, stored_len), result) in settle(pending_writes).await {
+        match result {
+            Ok(Ok(())) => {
+                state.metrics.value_size_hset_bytes.record(value_len);
+                state
+                    .metrics
+                    .stored_value_size_hset_bytes
+                    .record(stored_len);
+            }
+            Ok(Err(e)) => {
+                tracing::error!("Shard writer failed for HSETEX: {}", e);
+                first_error.get_or_insert("ERR database error");
+            }
+            Err(_) => {
+                tracing::error!("Shard writer task cancelled or panicked for HSETEX");
+                first_error.get_or_insert("ERR internal error");
             }
         }
-
-        state.metrics.value_size_hset_bytes.record(value_len);
-        state
-            .metrics
-            .stored_value_size_hset_bytes
-            .record(stored_len);
+    }
+    if let Some(error) = first_error {
+        return Ok(BytesFrame::Error(error.into()));
     }
 
     // Unlike HSET, HSETEX doesn't count new fields: Redis replies 1 once it
@@ -1950,7 +2005,9 @@ async fn hexpire_reply(
     let _guards = state.key_locks.lock_fields(&namespace, &field_refs).await;
     let expires_at = deadline.resolve();
 
-    let mut field_results: Vec<i64> = Vec::with_capacity(fields.len());
+    // Every op is sent before any is awaited, so they share writer batches
+    // instead of committing (and waiting out batch_timeout_ms) one by one.
+    let mut pending = Vec::with_capacity(fields.len());
     for field_key in fields {
         let shard_index = state.get_shard(&field_key);
         let sender = &state.shard_senders[shard_index];
@@ -1968,10 +2025,17 @@ async fn hexpire_reply(
         if sender.send(operation).await.is_err() {
             tracing::error!("Failed to send HEXPIRE operation to shard {}", shard_index);
             state.metrics.record_error("storage");
+            settle(pending).await;
             return BytesFrame::Error("ERR internal error".into());
         }
+        pending.push((field_key, responder_rx));
+    }
 
-        match responder_rx.await {
+    // Settle every op before replying, then report the first failure.
+    let mut field_results: Vec<i64> = Vec::with_capacity(pending.len());
+    let mut failed = false;
+    for (field_key, result) in settle(pending).await {
+        match result {
             Ok(Ok(result_code)) => field_results.push(result_code),
             Ok(Err(e)) => {
                 tracing::error!(
@@ -1981,14 +2045,17 @@ async fn hexpire_reply(
                     e
                 );
                 state.metrics.record_error("storage");
-                return BytesFrame::Error("ERR internal error".into());
+                failed = true;
             }
             Err(_) => {
                 tracing::error!("Shard writer task cancelled or panicked for HEXPIRE");
                 state.metrics.record_error("storage");
-                return BytesFrame::Error("ERR internal error".into());
+                failed = true;
             }
         }
+    }
+    if failed {
+        return BytesFrame::Error("ERR internal error".into());
     }
 
     // Return array of integers, one per field
@@ -6512,6 +6579,126 @@ mod tests {
         })
         .await;
         assert_null(frame);
+
+        ctx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sync_hsetex_error_waits_for_every_sent_write() {
+        // 17 fields with batch_size 16: f16 lands in a second batch, which
+        // waits out batch_timeout_ms. Replying ERR as soon as f0 fails used to
+        // release the locks first, so f16 appeared after the client's error.
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut cfg = single_read_connection_cfg(&temp_dir, false);
+        cfg.batch_size = Some(16);
+        cfg.batch_timeout_ms = Some(200);
+        let ctx = TestContext::from_cfg(temp_dir, cfg).await;
+        let state = &ctx.state;
+
+        // Create the namespace table, then make inserting f0 fail.
+        let seed = vec![("seed".to_string(), Bytes::from("v"))];
+        let reply = hsetex_reply(state, "h".to_string(), false, false, None, seed)
+            .await
+            .unwrap();
+        assert!(matches!(reply, BytesFrame::Integer(1)), "{reply:?}");
+        let table = shard_manager::namespace_table("h");
+        sqlx::query(&format!(
+            "CREATE TRIGGER fail_f0 BEFORE INSERT ON \"{table}\" WHEN NEW.key = 'f0' \
+             BEGIN SELECT RAISE(ABORT, 'forced failure'); END"
+        ))
+        .execute(&state.write_db_pools[0])
+        .await
+        .unwrap();
+
+        let fields: Vec<(String, Bytes)> = (0..17)
+            .map(|i| (format!("f{i}"), Bytes::from("v")))
+            .collect();
+        let reply = hsetex_reply(state, "h".to_string(), false, false, None, fields)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&reply, BytesFrame::Error(e) if e.starts_with("ERR")),
+            "{reply:?}"
+        );
+
+        // Every write the command sent has settled by the time it replied.
+        let (stored,): (i64,) = sqlx::query_as(&format!(
+            "SELECT COUNT(*) FROM \"{table}\" WHERE key LIKE 'f%'"
+        ))
+        .fetch_one(&state.write_db_pools[0])
+        .await
+        .unwrap();
+        assert_eq!(stored, 16, "f1..=f16 commit before the reply, f0 never");
+
+        ctx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sync_multi_key_writes_share_one_batch() {
+        // Each lone sync op waits out batch_timeout_ms before it commits, so
+        // awaiting each write before sending the next took FIELDS x timeout.
+        const TIMEOUT_MS: u64 = 200;
+        const FIELDS: usize = 5;
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut cfg = single_read_connection_cfg(&temp_dir, false);
+        cfg.batch_size = Some(16);
+        cfg.batch_timeout_ms = Some(TIMEOUT_MS);
+        let ctx = TestContext::from_cfg(temp_dir, cfg).await;
+        let state = &ctx.state;
+        let limit = Duration::from_millis(TIMEOUT_MS * 3);
+
+        let fields: Vec<String> = (0..FIELDS).map(|i| format!("f{i}")).collect();
+        let started = std::time::Instant::now();
+        let reply = hsetex_reply(
+            state,
+            "h".to_string(),
+            false,
+            false,
+            None,
+            fields
+                .iter()
+                .map(|f| (f.clone(), Bytes::from("v")))
+                .collect(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(reply, BytesFrame::Integer(1)), "{reply:?}");
+        assert!(
+            started.elapsed() < limit,
+            "HSETEX took {:?}",
+            started.elapsed()
+        );
+
+        let started = std::time::Instant::now();
+        let reply = hexpire_reply(state, "h".to_string(), Deadline::In(100), None, fields).await;
+        let BytesFrame::Array(codes) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(codes.len(), FIELDS);
+        assert!(
+            started.elapsed() < limit,
+            "HEXPIRE took {:?}",
+            started.elapsed()
+        );
+
+        let keys: Vec<String> = (0..FIELDS).map(|i| format!("k{i}")).collect();
+        for key in &keys {
+            sqlx::query(
+                "INSERT INTO blobs (key, data, created_at, updated_at) VALUES (?, x'00', 0, 0)",
+            )
+            .bind(key)
+            .execute(&state.write_db_pools[0])
+            .await
+            .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let reply = del_reply(state, keys).await;
+        assert!(matches!(reply, BytesFrame::Integer(5)), "{reply:?}");
+        assert!(
+            started.elapsed() < limit,
+            "DEL took {:?}",
+            started.elapsed()
+        );
 
         ctx.shutdown().await;
     }
