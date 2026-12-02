@@ -36,6 +36,12 @@ axum = "0.7"
 metrics = "0.23"
 metrics-exporter-prometheus = "0.15"
 
+[features]
+# Records an event trace of the async write path for checking against
+# specs/AsyncWrite.tla (see specs/README.md). Test-only: never enable it in a
+# release build.
+trace-validation = []
+
 [dev-dependencies]
 tempfile = "3.0"
 
@@ -43,6 +49,10 @@ tempfile = "3.0"
 tikv-jemallocator = { version = "0.7.0", features = [
     "override_allocator_on_supported_platforms",
 ] }
+
+[[test]]
+name = "trace_validation_test"
+required-features = ["trace-validation"]
 
 [profile.release]
 lto = true

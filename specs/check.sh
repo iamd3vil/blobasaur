@@ -9,6 +9,8 @@ TLA_VERSION="v1.7.4"
 TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TLA_JAR="${TLA2TOOLS_JAR:-$HOME/.cache/tla2tools/tla2tools.jar}"
 CHECKER="${CHECKER:-everystate}"
+# Directory with the spec and cfg to check; trace validation uses a work dir.
+CHECK_DIR="$SPECS_DIR"
 
 detect_platform() {
   local os arch
@@ -99,15 +101,15 @@ run_checker() {
       ensure_everystate
       "$EVERYSTATE_BIN" \
         -workers auto \
-        -config "$SPECS_DIR/$cfg" \
-        "$SPECS_DIR/$spec"
+        -config "$CHECK_DIR/$cfg" \
+        "$CHECK_DIR/$spec"
       ;;
     tlc)
       ensure_tlc
       java -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC \
         -workers auto -cleanup \
-        -config "$SPECS_DIR/$cfg" \
-        "$SPECS_DIR/$spec"
+        -config "$CHECK_DIR/$cfg" \
+        "$CHECK_DIR/$spec"
       ;;
     *)
       echo "ERROR: unsupported CHECKER='$CHECKER' (expected 'everystate' or 'tlc')" >&2
@@ -146,6 +148,80 @@ expect_violation() {
   echo "OK: reproduced '$pattern' (exit $rc)"
 }
 
+# Checks the trace in $1 against AsyncWrite.tla with the cfg $2, and expects
+# the spec to $3 it ("accept" or "reject"). On a wrong result, prints the
+# event that the spec could not explain and keeps the checker output next to
+# the trace.
+check_trace() {
+  local dir="$1"
+  local cfg="$2"
+  local expected="$3"
+  local out result
+  echo "=== [TRACE $expected EXPECTED] $dir ($cfg) ==="
+  cp "$SPECS_DIR/AsyncWrite.tla" "$SPECS_DIR/AsyncWriteTrace.tla" "$SPECS_DIR/$cfg" "$dir/"
+  set +e
+  out="$(CHECK_DIR="$dir" run_checker "AsyncWriteTrace.tla" "$cfg" 2>&1)"
+  set -e
+  printf '%s\n' "$out" > "$dir/checker.out"
+  if grep -q "Invariant TraceIncomplete is violated" <<< "$out"; then
+    result="accept"
+  elif grep -q "Deadlock reached" <<< "$out"; then
+    result="reject"
+  else
+    result="error"
+  fi
+  if [ "$result" = "$expected" ]; then
+    echo "OK: trace ${result}ed"
+    return
+  fi
+
+  echo "ERROR: expected the spec to $expected the trace, but the result is: $result" >&2
+  grep '^Error:' <<< "$out" | head -3 >&2
+  if [ "$result" = "reject" ]; then
+    # In the last state of the error trace, l is the first event the spec
+    # can't explain.
+    local l first
+    l="$(grep -o '^/\\ l = [0-9]*' <<< "$out" | tail -1 | grep -o '[0-9]*$')"
+    first="$(grep -n '^TraceLog == <<' "$dir/AsyncWriteTraceData.tla" | cut -d: -f1)"
+    echo "The spec can't explain event $l (the events before it, then it):" >&2
+    sed -n "$((first + l - 5)),$((first + l))p" "$dir/AsyncWriteTraceData.tla" >&2
+  fi
+  echo "Trace and full checker output: $dir" >&2
+  exit 1
+}
+
+# Trace validation: record a trace of the real server in each scenario of
+# tests/trace_validation_test.rs, and check that each is a behavior of
+# AsyncWrite.tla (see AsyncWriteTrace.tla). Then check that known-bad traces
+# are rejected, so a broken trace spec can't pass everything.
+run_trace() {
+  local work dir name cfg fixture
+  work="$(mktemp -d)"
+  echo "=== Recording traces (tests/trace_validation_test.rs) ==="
+  (cd "$ROOT_DIR" && BLOBASAUR_TRACE_OUT="$work/recorded" \
+    cargo test --locked --features trace-validation \
+      --test trace_validation_test -- --nocapture)
+
+  for dir in "$work"/recorded/*/; do
+    dir="${dir%/}"
+    name="$(basename "$dir")"
+    case "$name" in
+      # Failed batches drop acknowledged writes (#64); see the cfg.
+      writer-outage) cfg="AsyncWriteTrace_LostWrites.cfg" ;;
+      *) cfg="AsyncWriteTrace.cfg" ;;
+    esac
+    check_trace "$dir" "$cfg" accept
+  done
+
+  for fixture in "$SPECS_DIR"/trace-fixtures/*.tla; do
+    dir="$work/fixtures/$(basename "$fixture" .tla)"
+    mkdir -p "$dir"
+    cp "$fixture" "$dir/AsyncWriteTraceData.tla"
+    check_trace "$dir" "AsyncWriteTrace.cfg" reject
+  done
+  rm -rf "$work"
+}
+
 SUITE="${1:-all}"
 
 run_async_write() {
@@ -156,12 +232,17 @@ run_async_barrier() {
   expect_pass "AsyncWrite.tla" "AsyncWrite_BarrierOnly.cfg"
 }
 
+run_async_hash() {
+  expect_pass "AsyncWrite.tla" "AsyncWrite_Hash.cfg"
+}
+
 run_cluster_and_negatives() {
   # AsyncWrite negative checks
   expect_violation "AsyncWrite.tla" "AsyncWrite_Bug65.cfg" "Invariant Linearizable is violated"
   expect_violation "AsyncWrite.tla" "AsyncWrite_Bug64.cfg" "Invariant Linearizable is violated"
   expect_violation "AsyncWrite.tla" "AsyncWrite_BugKeyCountRollback.cfg" "Invariant KeyCountAccurate is violated"
   expect_violation "AsyncWrite.tla" "AsyncWrite_BugCleanupInflight.cfg" "Invariant Linearizable is violated"
+  expect_violation "AsyncWrite.tla" "AsyncWrite_HashBugBarrier.cfg" "Invariant Linearizable is violated"
 
   # Cluster routing & Chitchat gossip (slot handoff, crashes, partitions, convergence)
   expect_pass      "ClusterGossip.tla" "ClusterGossip.cfg"
@@ -173,7 +254,9 @@ case "$SUITE" in
   all)
     run_async_write
     run_async_barrier
+    run_async_hash
     run_cluster_and_negatives
+    run_trace
     ;;
   async-write)
     run_async_write
@@ -181,11 +264,17 @@ case "$SUITE" in
   async-barrier)
     run_async_barrier
     ;;
+  async-hash)
+    run_async_hash
+    ;;
   cluster-and-negatives)
     run_cluster_and_negatives
     ;;
+  trace)
+    run_trace
+    ;;
   *)
-    echo "Usage: $0 [all|async-write|async-barrier|cluster-and-negatives]" >&2
+    echo "Usage: $0 [all|async-write|async-barrier|async-hash|cluster-and-negatives|trace]" >&2
     exit 2
     ;;
 esac

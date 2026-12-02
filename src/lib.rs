@@ -9,6 +9,7 @@
 //! - Shard migration capabilities
 
 pub mod app_state;
+pub mod clock;
 pub mod cluster;
 pub mod compression;
 pub mod config;
@@ -18,6 +19,7 @@ pub mod migration;
 pub mod redis;
 pub mod server;
 pub mod shard_manager;
+pub mod trace;
 
 pub use app_state::AppState;
 pub use config::Cfg;

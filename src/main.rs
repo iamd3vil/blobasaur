@@ -16,6 +16,7 @@ use tokio::{
 };
 
 mod app_state;
+mod clock;
 mod cluster;
 mod compression;
 mod config;
@@ -25,6 +26,8 @@ mod migration;
 mod redis;
 mod server;
 mod shard_manager;
+#[allow(dead_code)] // The recording API is for tests only.
+mod trace;
 
 use app_state::AppState;
 use gumdrop::Options;

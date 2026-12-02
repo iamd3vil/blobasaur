@@ -1,7 +1,6 @@
 use crate::metrics::{Metrics, ShardMetrics};
 use crate::redis::protocol::HExpireCondition;
 use bytes::Bytes;
-use chrono::Utc;
 use metrics::Counter;
 use miette::{Result as MietteResult, miette};
 use moka::future::Cache;
@@ -263,6 +262,8 @@ pub async fn queue_pending(
         "queue_pending op must match pending entry kind and token"
     );
     let permit = sender.reserve().await?;
+    let mut step = crate::trace::step().await;
+    step.emit(|| crate::trace::Event::queued(&op));
     let pending_writes = &sender.metrics.async_writes_pending;
     cache
         .entry(key)
@@ -296,8 +297,10 @@ pub async fn queue_expire(
     responder: oneshot::Sender<Result<bool, String>>,
 ) -> Result<(), mpsc::error::SendError<()>> {
     let permit = sender.reserve().await?;
+    let mut step = crate::trace::step().await;
+    let traced_key = step.is_recording().then(|| key.clone());
     let op_key = key.clone();
-    cache
+    let result = cache
         .entry(key)
         .and_compute_with(|entry| async move {
             let next = match entry.map(|e| e.into_value()) {
@@ -335,6 +338,15 @@ pub async fn queue_expire(
             cache_op
         })
         .await;
+    step.emit(|| crate::trace::Event::ExpireStart {
+        key: traced_key.unwrap_or_default(),
+        expires_at,
+        cached: matches!(
+            result,
+            moka::ops::compute::CompResult::Inserted(_)
+                | moka::ops::compute::CompResult::ReplacedWith(_)
+        ),
+    });
     Ok(())
 }
 
@@ -906,7 +918,7 @@ pub fn is_expired_at(expires_at: Option<i64>, now: i64) -> bool {
 
 /// Whether `expires_at` has passed, by the same rule the DB queries use.
 pub fn is_expired(expires_at: Option<i64>) -> bool {
-    is_expired_at(expires_at, Utc::now().timestamp())
+    is_expired_at(expires_at, crate::clock::now_secs())
 }
 
 /// Whether a queued async op decides `key`'s existence at `now`: `Some(true)`
@@ -1082,6 +1094,7 @@ pub async fn shard_writer_task(writer: ShardWriter) {
         if !batch.is_empty() {
             let processed_batch_size = batch.len();
             let batch_start = std::time::Instant::now();
+            crate::trace::set_deferred(deferred_operation.is_some());
             process_batch(
                 shard_id,
                 &pool,
@@ -1130,6 +1143,7 @@ pub async fn shard_writer_task(writer: ShardWriter) {
         let processed_batch_size = batch.len();
         drained += processed_batch_size;
         let batch_start = std::time::Instant::now();
+        crate::trace::set_deferred(deferred_operation.is_some());
         process_batch(
             shard_id,
             &pool,
@@ -1145,6 +1159,9 @@ pub async fn shard_writer_task(writer: ShardWriter) {
         metrics.record_batch_operation(processed_batch_size, batch_duration);
     }
 
+    crate::trace::step()
+        .await
+        .emit(|| crate::trace::Event::WriterStop);
     tracing::info!(
         "Shard {} writer task stopped, drained {} pending ops",
         shard_id,
@@ -1261,6 +1278,10 @@ async fn process_batch(
         shard_id
     );
 
+    // The transaction is one trace step: taken before the writer connection,
+    // as the cleanup task does.
+    let mut step = crate::trace::step().await;
+
     // Start transaction
     let mut conn = shard_metrics.acquire(pool, "write").await;
     let tx_start = std::time::Instant::now();
@@ -1272,6 +1293,7 @@ async fn process_batch(
         drop(conn);
         tracing::error!("[Shard {}] Failed to start transaction: {}", shard_id, e);
         let error_message = format!("Transaction start failed: {}", e);
+        step.emit(|| crate::trace::Event::fail_batch(batch, key_count.load(Ordering::Relaxed)));
         clear_pending_entries(batch, inflight_cache, inflight_hcache).await;
 
         // Send errors to all synchronous operations and clear batch
@@ -1346,7 +1368,7 @@ async fn process_batch(
                     sync_operations.push(idx)
                 }
 
-                let now = Utc::now().timestamp();
+                let now = crate::clock::now_secs();
 
                 // Check if record exists to determine if this is an insert or update
                 match sqlx::query("SELECT 1 FROM blobs WHERE key = ?")
@@ -1441,7 +1463,7 @@ async fn process_batch(
                     tracing::error!("[Shard {}] Failed to ensure table exists: {}", shard_id, e);
                     Err(e)
                 } else {
-                    let now = Utc::now().timestamp();
+                    let now = crate::clock::now_secs();
 
                     // Check if record exists to determine if this is an insert or update
                     let query = format!("SELECT 1 FROM {} WHERE key = ?", table_name);
@@ -1542,7 +1564,7 @@ async fn process_batch(
                     tracing::error!("[Shard {}] Failed to ensure table exists: {}", shard_id, e);
                     Err(e)
                 } else {
-                    let now = Utc::now().timestamp();
+                    let now = crate::clock::now_secs();
 
                     // Check if record exists to determine if this is an insert or update
                     let query = format!("SELECT 1 FROM {} WHERE key = ?", table_name);
@@ -1655,7 +1677,7 @@ async fn process_batch(
                 )
                 .bind(expires_at)
                 .bind(key)
-                .bind(Utc::now().timestamp())
+                .bind(crate::clock::now_secs())
                 .execute(&mut *tx)
                 .await
                 {
@@ -1744,10 +1766,19 @@ async fn process_batch(
             }
         }
     };
-    if commit_result.is_ok() {
+    let committed = commit_result.is_ok();
+    if committed {
         if batch_delta != 0 {
             key_count.fetch_add(batch_delta, Ordering::Relaxed);
         }
+        step.emit(|| {
+            crate::trace::Event::commit(
+                batch,
+                key_count.load(Ordering::Relaxed),
+                expire_results.iter().map(|&(_, found)| found),
+                hexpire_results.iter().map(|&(_, code)| code),
+            )
+        });
     } else {
         for table in created_tables {
             known_tables.remove(&table);
@@ -1769,6 +1800,15 @@ async fn process_batch(
         shard_metrics.record_sqlite_error("execute", e);
     }
 
+    // A committed batch is cleared in a step of its own, after the writer
+    // connection is returned; a failed one is cleared in the same step.
+    let mut step = if committed {
+        step.end();
+        crate::trace::step().await
+    } else {
+        step.emit(|| crate::trace::Event::fail_batch(batch, key_count.load(Ordering::Relaxed)));
+        step
+    };
     clear_pending_entries(batch, inflight_cache, inflight_hcache).await;
 
     // An op succeeded only if its own statement and the commit both did. A
@@ -1854,6 +1894,9 @@ async fn process_batch(
             }
         }
     }
+    if committed {
+        step.emit(|| crate::trace::Event::ClearAndReply);
+    }
 }
 
 /// Begins the batch transaction on the writer connection, if there is one.
@@ -1912,7 +1955,7 @@ async fn handle_hexpire_operation(
     let table_name = namespace_table(namespace);
 
     // Treat logically expired fields as non-existent.
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let select_query = format!(
         "SELECT expires_at FROM {} WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
         table_name
@@ -2431,6 +2474,8 @@ async fn delete_expired(
     // index range read. Paging by rowid alone makes SQLite walk the whole table.
     let mut cursor: (i64, i64) = (i64::MIN, 0);
     loop {
+        // Each chunk is one trace step, taken before the writer connection.
+        let mut step = crate::trace::step().await;
         let mut conn = pool.acquire().await?;
         let candidates: Vec<(i64, String, i64)> = sqlx::query_as(&select_query)
             .bind(now)
@@ -2448,6 +2493,7 @@ async fn delete_expired(
         cursor = (last_expires_at, last_rowid);
 
         let mut to_delete: Vec<i64> = Vec::with_capacity(fetched);
+        let mut traced_keys = Vec::new();
         for (rowid, key, _) in candidates {
             let is_inflight = match namespace {
                 Some(ns) => inflight_cache.contains_key(&namespaced_key(ns, &key)),
@@ -2455,9 +2501,13 @@ async fn delete_expired(
             };
             if !is_inflight {
                 to_delete.push(rowid);
+                if step.is_recording() {
+                    traced_keys.push(key);
+                }
             }
         }
 
+        let mut traced_keys = traced_keys.chunks(MAX_IN_PARAMS);
         for batch in to_delete.chunks(MAX_IN_PARAMS) {
             let placeholders = vec!["?"; batch.len()].join(", ");
             let delete_query = format!(
@@ -2468,6 +2518,26 @@ async fn delete_expired(
                 query = query.bind(*rowid);
             }
             let deleted = query.bind(now).execute(&mut *conn).await?.rows_affected();
+            if let Some(keys) = traced_keys.next() {
+                // No other step runs, so every selected row is still there.
+                if keys.len() as u64 == deleted {
+                    for key in keys {
+                        step.emit(|| crate::trace::Event::Cleanup {
+                            key: match namespace {
+                                Some(ns) => namespaced_key(ns, key),
+                                None => key.clone(),
+                            },
+                        });
+                    }
+                } else {
+                    step.emit(|| {
+                        crate::trace::Event::Unmodeled(format!(
+                            "cleanup of {table} deleted {deleted} of {} rows",
+                            keys.len()
+                        ))
+                    });
+                }
+            }
             deleted_counter.increment(deleted);
             if deleted > 0 {
                 key_count.fetch_sub(deleted as i64, Ordering::Relaxed);
@@ -2507,7 +2577,7 @@ pub async fn shard_cleanup_task(
 
         let started = std::time::Instant::now();
         let mut ok = true;
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::clock::now_secs();
 
         // The main blobs table plus every namespaced "blobs_*" table with its
         // original namespace name (when mapped in blob_namespaces) so we can
@@ -2593,6 +2663,7 @@ pub async fn shard_cleanup_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
     use std::str::FromStr;
     use tempfile::TempDir;

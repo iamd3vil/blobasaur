@@ -142,6 +142,9 @@ pub async fn run(
         );
     }
 
+    crate::trace::step()
+        .await
+        .emit(|| crate::trace::Event::TriggerShutdown);
     writers_shutdown.cancel();
     let mut drain_failed = false;
     for (shard_id, writer) in writers.iter_mut().enumerate() {
@@ -616,13 +619,31 @@ async fn handle_get(
     // evaluates SQLite expiry at the same point in time, preventing an
     // intermediate SET EX row from reading as expired after a newer persistent
     // SET already overwrote it in inflight_cache.
-    let read_ts = chrono::Utc::now().timestamp();
+    let mut step = crate::trace::step().await;
+    let read_ts = crate::clock::now_secs();
 
-    // First check inflight cache for pending writes
-    match state.inflight_cache.get(&key).await {
-        Some(Pending::Value {
-            data, expires_at, ..
-        }) if !shard_manager::is_expired_at(expires_at, read_ts) => {
+    // First check inflight cache for pending writes: `Some(None)` is a queued
+    // DEL, or a queued SET that has already expired.
+    let cached = state
+        .inflight_cache
+        .get(&key)
+        .await
+        .map(|pending| match pending {
+            Pending::Value {
+                data, expires_at, ..
+            } if !shard_manager::is_expired_at(expires_at, read_ts) => Some(data),
+            _ => None,
+        });
+    step.emit(|| crate::trace::Event::GetStart {
+        key: key.clone(),
+        hit: cached.is_some(),
+        value: cached
+            .as_ref()
+            .and_then(|data| data.as_deref().map(crate::trace::text)),
+    });
+    step.end();
+    match cached {
+        Some(Some(data)) => {
             state.metrics.record_read("get", "inflight", "hit");
             // Decompress if needed
             let data = decompress_if_enabled(state, data).await?;
@@ -631,8 +652,7 @@ async fn handle_get(
             write_bulk(stream, &data).await?;
             return Ok(());
         }
-        // A queued DEL, or a queued SET that has already expired.
-        Some(_) => {
+        Some(None) => {
             state.metrics.record_read("get", "inflight", "miss");
             stream
                 .write_all(&serialize_frame(&BytesFrame::Null))
@@ -651,13 +671,21 @@ async fn handle_get(
     .bind(&key)
     .bind(read_ts);
     let shard_metrics = &state.shard_senders[shard_index].metrics;
-    match async {
+    let mut step = crate::trace::step().await;
+    let row = async {
         query
             .fetch_optional(&mut *shard_metrics.acquire(pool, "read").await?)
             .await
     }
-    .await
-    {
+    .await;
+    step.emit(|| match &row {
+        Ok(row) => crate::trace::Event::GetDb {
+            value: row.as_ref().map(|row| crate::trace::text(&row.0)),
+        },
+        Err(e) => crate::trace::Event::Unmodeled(format!("GET error: {e}")),
+    });
+    step.end();
+    match row {
         Ok(Some(row)) => {
             state.metrics.record_read("get", "sqlite", "hit");
             // Decompress if needed
@@ -836,26 +864,42 @@ async fn del_reply(state: &Arc<AppState>, mut keys: Vec<String>) -> BytesFrame {
         // afterwards and bring the key back. A queued DEL means it's gone.
         // Otherwise check the DB. A failed check (e.g. the shard file is
         // locked or unreadable) must not be reported as "key not found".
-        let read_ts = chrono::Utc::now().timestamp();
-        let exists =
-            match shard_manager::pending_exists_at(&state.inflight_cache, &key, read_ts).await {
-                Some(exists) => exists,
-                None => match sqlx::query(
+        let mut step = crate::trace::step().await;
+        let read_ts = crate::clock::now_secs();
+        let pending = shard_manager::pending_exists_at(&state.inflight_cache, &key, read_ts).await;
+        step.emit(|| crate::trace::Event::DelStart {
+            key: key.clone(),
+            cache: crate::trace::CacheState::from_pending(pending),
+        });
+        step.end();
+        let exists = match pending {
+            Some(exists) => exists,
+            None => {
+                let mut step = crate::trace::step().await;
+                let row = sqlx::query(
                     "SELECT 1 FROM blobs WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
                 )
                 .bind(&key)
                 .bind(read_ts)
                 .fetch_optional(pool)
-                .await
-                {
+                .await;
+                step.emit(|| match &row {
+                    Ok(row) => crate::trace::Event::DelDb {
+                        exists: row.is_some(),
+                    },
+                    Err(e) => crate::trace::Event::Unmodeled(format!("DEL check error: {e}")),
+                });
+                step.end();
+                match row {
                     Ok(row) => row.is_some(),
                     Err(e) => {
                         tracing::error!("Failed to check DEL existence for key {}: {}", key, e);
                         settle(pending_deletes).await;
                         return BytesFrame::Error("ERR database error".into());
                     }
-                },
-            };
+                }
+            }
+        };
 
         if !exists {
             continue; // Key doesn't exist, skip
@@ -928,7 +972,7 @@ async fn handle_exists(
     state: &Arc<AppState>,
     key: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let read_ts = chrono::Utc::now().timestamp();
+    let read_ts = crate::clock::now_secs();
 
     // A queued async SET or DEL decides it, as it does for GET.
     if let Some(exists) =
@@ -1149,11 +1193,16 @@ async fn hash_field_live(
     namespace: &str,
     key: &str,
 ) -> Result<bool, sqlx::Error> {
-    let read_ts = chrono::Utc::now().timestamp();
     let namespaced_key = state.namespaced_key(namespace, key);
-    if let Some(exists) =
-        shard_manager::pending_exists_at(&state.inflight_hcache, &namespaced_key, read_ts).await
-    {
+    let mut step = crate::trace::step().await;
+    let read_ts = crate::clock::now_secs();
+    let pending =
+        shard_manager::pending_exists_at(&state.inflight_hcache, &namespaced_key, read_ts).await;
+    step.emit(|| crate::trace::Event::HCheck {
+        cache: crate::trace::CacheState::from_pending(pending),
+    });
+    step.end();
+    if let Some(exists) = pending {
         return Ok(exists);
     }
 
@@ -1162,7 +1211,8 @@ async fn hash_field_live(
         "SELECT 1 FROM {} WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
         table_name
     );
-    match sqlx::query(&query)
+    let mut step = crate::trace::step().await;
+    let exists = match sqlx::query(&query)
         .bind(key)
         .bind(read_ts)
         .fetch_optional(pool)
@@ -1171,7 +1221,12 @@ async fn hash_field_live(
         Ok(row) => Ok(row.is_some()),
         Err(e) if shard_manager::is_missing_table(&e, &table_name) => Ok(false),
         Err(e) => Err(e),
-    }
+    };
+    step.emit(|| match &exists {
+        Ok(exists) => crate::trace::Event::HCheckDb { exists: *exists },
+        Err(e) => crate::trace::Event::Unmodeled(format!("hash field check error: {e}")),
+    });
+    exists
 }
 
 /// Returns the existing live expiry of a hash field (checking the inflight
@@ -1184,10 +1239,14 @@ async fn hash_field_live_expires_at(
     namespace: &str,
     key: &str,
 ) -> Result<Option<i64>, sqlx::Error> {
-    let read_ts = chrono::Utc::now().timestamp();
     let namespaced_key = state.namespaced_key(namespace, key);
-    if let Some(pending) = state.inflight_hcache.get(&namespaced_key).await {
-        return Ok(match pending {
+    let mut step = crate::trace::step().await;
+    let read_ts = crate::clock::now_secs();
+    let cached = state
+        .inflight_hcache
+        .get(&namespaced_key)
+        .await
+        .map(|pending| match pending {
             Pending::Value { expires_at, .. }
                 if !shard_manager::is_expired_at(expires_at, read_ts) =>
             {
@@ -1195,13 +1254,21 @@ async fn hash_field_live_expires_at(
             }
             _ => None,
         });
+    step.emit(|| crate::trace::Event::HKeepTtl {
+        hit: cached.is_some(),
+        expires_at: cached.flatten(),
+    });
+    step.end();
+    if let Some(expires_at) = cached {
+        return Ok(expires_at);
     }
     let table_name = shard_manager::namespace_table(namespace);
     let query = format!(
         "SELECT expires_at FROM {} WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
         table_name
     );
-    match sqlx::query_as::<_, (Option<i64>,)>(&query)
+    let mut step = crate::trace::step().await;
+    let expires_at = match sqlx::query_as::<_, (Option<i64>,)>(&query)
         .bind(key)
         .bind(read_ts)
         .fetch_optional(pool)
@@ -1211,7 +1278,14 @@ async fn hash_field_live_expires_at(
         Ok(None) => Ok(None),
         Err(e) if shard_manager::is_missing_table(&e, &table_name) => Ok(None),
         Err(e) => Err(e),
-    }
+    };
+    step.emit(|| match &expires_at {
+        Ok(expires_at) => crate::trace::Event::HKeepTtlDb {
+            expires_at: *expires_at,
+        },
+        Err(e) => crate::trace::Event::Unmodeled(format!("KEEPTTL read error: {e}")),
+    });
+    expires_at
 }
 
 async fn handle_hget(
@@ -1230,14 +1304,32 @@ async fn handle_hget(
         return Ok(());
     }
 
-    let read_ts = chrono::Utc::now().timestamp();
-
-    // First check inflight cache for pending writes
     let namespaced_key = state.namespaced_key(&namespace, &key);
-    match state.inflight_hcache.get(&namespaced_key).await {
-        Some(Pending::Value {
-            data, expires_at, ..
-        }) if !shard_manager::is_expired_at(expires_at, read_ts) => {
+    let mut step = crate::trace::step().await;
+    let read_ts = crate::clock::now_secs();
+
+    // First check inflight cache for pending writes: `Some(None)` is a queued
+    // HDEL, or a queued HSETEX that has already expired.
+    let cached = state
+        .inflight_hcache
+        .get(&namespaced_key)
+        .await
+        .map(|pending| match pending {
+            Pending::Value {
+                data, expires_at, ..
+            } if !shard_manager::is_expired_at(expires_at, read_ts) => Some(data),
+            _ => None,
+        });
+    step.emit(|| crate::trace::Event::GetStart {
+        key: namespaced_key.clone(),
+        hit: cached.is_some(),
+        value: cached
+            .as_ref()
+            .and_then(|data| data.as_deref().map(crate::trace::text)),
+    });
+    step.end();
+    match cached {
+        Some(Some(data)) => {
             state.metrics.record_read("hget", "inflight", "hit");
             // Decompress if needed
             let data = decompress_if_enabled(state, data).await?;
@@ -1249,8 +1341,7 @@ async fn handle_hget(
             write_bulk(stream, &data).await?;
             return Ok(());
         }
-        // A queued HDEL, or a queued HSETEX that has already expired.
-        Some(_) => {
+        Some(None) => {
             state.metrics.record_read("hget", "inflight", "miss");
             stream
                 .write_all(&serialize_frame(&BytesFrame::Null))
@@ -1273,13 +1364,24 @@ async fn handle_hget(
         .bind(&key)
         .bind(read_ts);
     let shard_metrics = &state.shard_senders[shard_index].metrics;
-    match async {
+    let mut step = crate::trace::step().await;
+    let row = async {
         query
             .fetch_optional(&mut *shard_metrics.acquire(pool, "read").await?)
             .await
     }
-    .await
-    {
+    .await;
+    step.emit(|| match &row {
+        Ok(row) => crate::trace::Event::GetDb {
+            value: row.as_ref().map(|row| crate::trace::text(&row.0)),
+        },
+        Err(e) if shard_manager::is_missing_table(e, &table_name) => {
+            crate::trace::Event::GetDb { value: None }
+        }
+        Err(e) => crate::trace::Event::Unmodeled(format!("HGET error: {e}")),
+    });
+    step.end();
+    match row {
         Ok(Some(row)) => {
             state.metrics.record_read("hget", "sqlite", "hit");
             // Decompress if needed
@@ -1351,6 +1453,15 @@ async fn hset_reply(
         .key_locks
         .lock_fields(&namespace, &[key.as_str()])
         .await;
+    crate::trace::record_step(|| crate::trace::Event::HStart {
+        key: state.namespaced_key(&namespace, &key),
+        cmd: "HSET",
+        cond: "none",
+        mode: "none",
+        expires_at: None,
+        value: Some(crate::trace::text(&value)),
+    })
+    .await;
 
     let existed_before = match hash_field_live(state, pool, &namespace, &key).await {
         Ok(exists) => exists,
@@ -1495,6 +1606,7 @@ async fn hsetex_reply(
 
     // Resolved only now, so time spent waiting for the locks doesn't shorten
     // a relative TTL.
+    let mut step = crate::trace::step().await;
     let keep_ttl = expire_option == Some(ExpireOption::KeepTtl);
     let expires_at = match expire_option {
         Some(ExpireOption::Ex(seconds)) => Some(expiry_in(seconds as i64)),
@@ -1504,6 +1616,30 @@ async fn hsetex_reply(
         Some(ExpireOption::PxAt(timestamp)) => Some(pxat_secs(timestamp)),
         Some(ExpireOption::KeepTtl) | None => None,
     };
+    step.emit(|| match fields.as_slice() {
+        [(field_key, value)] => crate::trace::Event::HStart {
+            key: state.namespaced_key(&namespace, field_key),
+            cmd: "HSETEX",
+            cond: if fnx {
+                "fnx"
+            } else if fxx {
+                "fxx"
+            } else {
+                "none"
+            },
+            mode: if keep_ttl {
+                "keep"
+            } else if expires_at.is_some() {
+                "ex"
+            } else {
+                "none"
+            },
+            expires_at,
+            value: Some(crate::trace::text(value)),
+        },
+        _ => crate::trace::Event::Unmodeled(format!("HSETEX of {} fields", fields.len())),
+    });
+    step.end();
 
     // Check every field before writing any, so a failed FNX/FXX condition
     // leaves the hash untouched.
@@ -1536,7 +1672,7 @@ async fn hsetex_reply(
         checked.push((field_key, field_value, shard_index));
     }
 
-    if expires_at.is_some_and(|deadline| deadline <= chrono::Utc::now().timestamp()) {
+    if expires_at.is_some_and(|deadline| deadline <= crate::clock::now_secs()) {
         for (field, _, shard) in checked {
             let reply = delete_hash_field(state, namespace.clone(), field, shard).await;
             if matches!(reply, BytesFrame::Error(_)) {
@@ -1728,6 +1864,15 @@ async fn hdel_reply(state: &Arc<AppState>, namespace: String, key: String) -> By
         .key_locks
         .lock_fields(&namespace, &[key.as_str()])
         .await;
+    crate::trace::record_step(|| crate::trace::Event::HStart {
+        key: state.namespaced_key(&namespace, &key),
+        cmd: "HDEL",
+        cond: "none",
+        mode: "none",
+        expires_at: None,
+        value: None,
+    })
+    .await;
 
     // A queued async HSET counts as existing: skipping the delete would let
     // that HSET commit afterwards and bring the field back. A failed check
@@ -1833,16 +1978,20 @@ async fn handle_hexists(
         return Ok(());
     }
 
-    let read_ts = chrono::Utc::now().timestamp();
+    let namespaced_key = state.namespaced_key(&namespace, &key);
+    let mut step = crate::trace::step().await;
+    let read_ts = crate::clock::now_secs();
 
     // A queued async HSET or HDEL decides it, as it does for HGET.
-    if let Some(exists) = shard_manager::pending_exists_at(
-        &state.inflight_hcache,
-        &state.namespaced_key(&namespace, &key),
-        read_ts,
-    )
-    .await
-    {
+    let pending =
+        shard_manager::pending_exists_at(&state.inflight_hcache, &namespaced_key, read_ts).await;
+    step.emit(|| crate::trace::Event::HExistsStart {
+        key: namespaced_key.clone(),
+        hit: pending.is_some(),
+        exists: pending == Some(true),
+    });
+    step.end();
+    if let Some(exists) = pending {
         stream
             .write_all(&serialize_frame(&BytesFrame::Integer(exists as i64)))
             .await?;
@@ -1858,12 +2007,23 @@ async fn handle_hexists(
         table_name
     );
 
-    match sqlx::query(&query)
+    let mut step = crate::trace::step().await;
+    let row = sqlx::query(&query)
         .bind(&key)
         .bind(read_ts)
         .fetch_optional(pool)
-        .await
-    {
+        .await;
+    step.emit(|| match &row {
+        Ok(row) => crate::trace::Event::HExistsDb {
+            exists: row.is_some(),
+        },
+        Err(e) if shard_manager::is_missing_table(e, &table_name) => {
+            crate::trace::Event::HExistsDb { exists: false }
+        }
+        Err(e) => crate::trace::Event::Unmodeled(format!("HEXISTS error: {e}")),
+    });
+    step.end();
+    match row {
         Ok(Some(_)) => {
             let response = BytesFrame::Integer(1);
             stream.write_all(&serialize_frame(&response)).await?;
@@ -1941,7 +2101,7 @@ fn expiry_from(now: chrono::DateTime<chrono::Utc>, seconds: i64) -> i64 {
 }
 
 fn expiry_in(seconds: i64) -> i64 {
-    expiry_from(chrono::Utc::now(), seconds)
+    expiry_from(crate::clock::now(), seconds)
 }
 
 /// A Unix time in milliseconds as a whole-second expiry, rounded up so the
@@ -2007,7 +2167,8 @@ async fn hexpire_reply(
 
     // Every op is sent before any is awaited, so they share writer batches
     // instead of committing (and waiting out batch_timeout_ms) one by one.
-    let mut pending = Vec::with_capacity(fields.len());
+    let field_count = fields.len();
+    let mut pending = Vec::with_capacity(field_count);
     for field_key in fields {
         let shard_index = state.get_shard(&field_key);
         let sender = &state.shard_senders[shard_index];
@@ -2022,12 +2183,23 @@ async fn hexpire_reply(
             responder: responder_tx,
         };
 
-        if sender.send(operation).await.is_err() {
+        let Ok(permit) = sender.reserve().await else {
             tracing::error!("Failed to send HEXPIRE operation to shard {}", shard_index);
             state.metrics.record_error("storage");
             settle(pending).await;
             return BytesFrame::Error("ERR internal error".into());
-        }
+        };
+        let mut step = crate::trace::step().await;
+        permit.send(operation);
+        step.emit(|| match field_count {
+            1 => crate::trace::Event::HExpireStart {
+                key: state.namespaced_key(&namespace, &field_key),
+                expires_at,
+                cond: crate::trace::hexpire_cond(condition),
+            },
+            n => crate::trace::Event::Unmodeled(format!("HEXPIRE of {n} fields")),
+        });
+        step.end();
         pending.push((field_key, responder_rx));
     }
 
@@ -2241,11 +2413,15 @@ async fn handle_ttl(
     state: &Arc<AppState>,
     key: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let now = chrono::Utc::now();
+    let mut step = crate::trace::step().await;
+    let now = crate::clock::now();
 
     // A queued SET or DEL decides it, as it does for GET.
-    if let Some(pending) = state.inflight_cache.get(&key).await {
-        let ttl = match pending {
+    let cached = state
+        .inflight_cache
+        .get(&key)
+        .await
+        .map(|pending| match pending {
             Pending::Value {
                 expires_at: None, ..
             } => -1,
@@ -2254,7 +2430,14 @@ async fn handle_ttl(
                 ..
             } if expires_at > now.timestamp() => expires_at - whole_secs_up(now),
             _ => -2,
-        };
+        });
+    step.emit(|| crate::trace::Event::TtlStart {
+        key: key.clone(),
+        hit: cached.is_some(),
+        ttl: cached.unwrap_or(-2),
+    });
+    step.end();
+    if let Some(ttl) = cached {
         stream
             .write_all(&serialize_frame(&BytesFrame::Integer(ttl)))
             .await?;
@@ -2264,27 +2447,29 @@ async fn handle_ttl(
     let shard_index = state.get_shard(&key);
     let pool = &state.db_pools[shard_index];
 
-    match sqlx::query_as::<_, (Option<i64>,)>(
+    let mut step = crate::trace::step().await;
+    let ttl = sqlx::query_as::<_, (Option<i64>,)>(
         "SELECT expires_at FROM blobs WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
     )
     .bind(&key)
     .bind(now.timestamp())
     .fetch_optional(pool)
     .await
-    {
-        Ok(Some((expires_at,))) => {
-            let ttl = match expires_at {
-                // Counted from `now` rounded up, as expiry_from sets it, so
-                // a fresh EX 100 reports 100.
-                Some(expires_at) => expires_at - whole_secs_up(now),
-                None => -1, // Key exists but has no expiration
-            };
+    .map(|row| match row {
+        // Counted from `now` rounded up, as expiry_from sets it, so a fresh
+        // EX 100 reports 100.
+        Some((Some(expires_at),)) => expires_at - whole_secs_up(now),
+        Some((None,)) => -1, // Key exists but has no expiration
+        None => -2,          // Key doesn't exist or is expired
+    });
+    step.emit(|| match &ttl {
+        Ok(ttl) => crate::trace::Event::TtlDb { ttl: *ttl },
+        Err(e) => crate::trace::Event::Unmodeled(format!("TTL error: {e}")),
+    });
+    step.end();
+    match ttl {
+        Ok(ttl) => {
             let response = BytesFrame::Integer(ttl);
-            stream.write_all(&serialize_frame(&response)).await?;
-        }
-        Ok(None) => {
-            // Key doesn't exist or is expired
-            let response = BytesFrame::Integer(-2);
             stream.write_all(&serialize_frame(&response)).await?;
         }
         Err(e) => {
