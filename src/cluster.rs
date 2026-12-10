@@ -61,6 +61,16 @@ pub struct ClusterNode {
     pub _state: String,
 }
 
+/// A contiguous run of slots and the node that serves it, as CLUSTER SLOTS reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotRange {
+    pub start: u16,
+    pub end: u16,
+    pub node_id: String,
+    pub ip: String,
+    pub port: u16,
+}
+
 /// Gossip data structure for sharing node information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct NodeGossipData {
@@ -456,22 +466,7 @@ impl ClusterManager {
 
         // Add local node
         let local_slots_ranges = Self::slots_to_ranges(&local_slots);
-        let (local_ip, local_port) = if let Some(ref advertise_addr) = self.config.advertise_addr {
-            // Parse advertise_addr which is in "ip:port" format
-            if let Some((ip, port)) = advertise_addr.split_once(':') {
-                (
-                    ip.to_string(),
-                    port.parse().unwrap_or(self.local_addr.port()),
-                )
-            } else {
-                // If no port in advertise_addr, use the IP with local port
-                (advertise_addr.clone(), self.local_addr.port())
-            }
-        } else if self.local_addr.ip().is_unspecified() {
-            ("127.0.0.1".to_string(), self.local_addr.port())
-        } else {
-            (self.local_addr.ip().to_string(), self.local_addr.port())
-        };
+        let (local_ip, local_port) = local_endpoint(&self.config, self.local_addr);
 
         let local_info = format!(
             "{} {}:{} myself,master - 0 0 0 connected {}",
@@ -495,41 +490,53 @@ impl ClusterManager {
         format!("{}\n", result.join("\n"))
     }
 
+    /// Every slot owner known to this node (itself and its gossip peers), as
+    /// contiguous ranges sorted by start slot, for CLUSTER SLOTS.
+    pub async fn get_cluster_slots(&self) -> Vec<SlotRange> {
+        let (local_ip, local_port) = local_endpoint(&self.config, self.local_addr);
+        let local_slots = self.local_slots.read().await;
+        let nodes = self.nodes.read().await;
+
+        let mut ranges: Vec<SlotRange> = contiguous_runs(&local_slots)
+            .into_iter()
+            .map(|(start, end)| SlotRange {
+                start,
+                end,
+                node_id: self.node_id.clone(),
+                ip: local_ip.clone(),
+                port: local_port,
+            })
+            .collect();
+        for node in nodes.values() {
+            ranges.extend(
+                contiguous_runs(&node.slots)
+                    .into_iter()
+                    .map(|(start, end)| SlotRange {
+                        start,
+                        end,
+                        node_id: node.id.clone(),
+                        ip: node.addr.ip().to_string(),
+                        port: node.addr.port(),
+                    }),
+            );
+        }
+        ranges.sort_by_key(|r| (r.start, r.end));
+        ranges
+    }
+
     /// Convert slots set to Redis slot ranges format
     fn slots_to_ranges(slots: &HashSet<u16>) -> String {
-        if slots.is_empty() {
-            return String::new();
-        }
-
-        let mut sorted_slots: Vec<u16> = slots.iter().copied().collect();
-        sorted_slots.sort();
-
-        let mut ranges = Vec::new();
-        let mut start = sorted_slots[0];
-        let mut end = sorted_slots[0];
-
-        for &slot in &sorted_slots[1..] {
-            if slot == end + 1 {
-                end = slot;
-            } else {
+        contiguous_runs(slots)
+            .into_iter()
+            .map(|(start, end)| {
                 if start == end {
-                    ranges.push(start.to_string());
+                    start.to_string()
                 } else {
-                    ranges.push(format!("{}-{}", start, end));
+                    format!("{}-{}", start, end)
                 }
-                start = slot;
-                end = slot;
-            }
-        }
-
-        // Add the last range
-        if start == end {
-            ranges.push(start.to_string());
-        } else {
-            ranges.push(format!("{}-{}", start, end));
-        }
-
-        ranges.join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Get cluster info for CLUSTER INFO command
@@ -634,6 +641,7 @@ impl ClusterManager {
     }
 
     /// Get slots owned by this node
+    #[cfg(test)]
     pub async fn get_local_slots(&self) -> HashSet<u16> {
         self.local_slots.read().await.clone()
     }
@@ -651,6 +659,38 @@ impl ClusterManager {
         }
         info!("Shutting down cluster manager");
     }
+}
+
+/// The Redis address this node advertises to clients: `advertise_addr` when
+/// set (with the local port if it has none), otherwise the bound address, with
+/// an unspecified IP reported as 127.0.0.1.
+fn local_endpoint(config: &ClusterConfig, local_addr: SocketAddr) -> (String, u16) {
+    if let Some(ref advertise_addr) = config.advertise_addr {
+        if let Some((ip, port)) = advertise_addr.split_once(':') {
+            (ip.to_string(), port.parse().unwrap_or(local_addr.port()))
+        } else {
+            (advertise_addr.clone(), local_addr.port())
+        }
+    } else if local_addr.ip().is_unspecified() {
+        ("127.0.0.1".to_string(), local_addr.port())
+    } else {
+        (local_addr.ip().to_string(), local_addr.port())
+    }
+}
+
+/// Group slots into sorted, inclusive `(start, end)` runs of consecutive slots.
+fn contiguous_runs(slots: &HashSet<u16>) -> Vec<(u16, u16)> {
+    let mut sorted: Vec<u16> = slots.iter().copied().collect();
+    sorted.sort_unstable();
+
+    let mut runs: Vec<(u16, u16)> = Vec::new();
+    for slot in sorted {
+        match runs.last_mut() {
+            Some((_, end)) if *end + 1 == slot => *end = slot,
+            _ => runs.push((slot, slot)),
+        }
+    }
+    runs
 }
 
 /// The address peers should gossip to. `advertise_addr` is the Redis address
@@ -925,6 +965,47 @@ mod tests {
             local_addr: "127.0.0.1:6401".parse().unwrap(),
             namespace_strategy: NamespaceDistributionStrategy::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn cluster_slots_lists_every_known_owner() {
+        let manager = make_test_manager((0..=99).chain(200..=299));
+        manager.nodes.write().await.insert(
+            "node-b".to_string(),
+            ClusterNode {
+                id: "node-b".to_string(),
+                addr: "10.0.0.2:6379".parse().unwrap(),
+                slots: (100..=199).chain([16383]).collect(),
+                _state: "master".to_string(),
+            },
+        );
+
+        let range = |start, end, node_id: &str, ip: &str, port| SlotRange {
+            start,
+            end,
+            node_id: node_id.to_string(),
+            ip: ip.to_string(),
+            port,
+        };
+        assert_eq!(
+            manager.get_cluster_slots().await,
+            vec![
+                range(0, 99, "node-a", "127.0.0.1", 6401),
+                range(100, 199, "node-b", "10.0.0.2", 6379),
+                range(200, 299, "node-a", "127.0.0.1", 6401),
+                range(16383, 16383, "node-b", "10.0.0.2", 6379),
+            ]
+        );
+
+        // Without peers, only the local ranges are listed.
+        manager.nodes.write().await.clear();
+        assert_eq!(
+            manager.get_cluster_slots().await,
+            vec![
+                range(0, 99, "node-a", "127.0.0.1", 6401),
+                range(200, 299, "node-a", "127.0.0.1", 6401),
+            ]
+        );
     }
 
     #[tokio::test]

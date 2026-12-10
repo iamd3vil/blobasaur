@@ -1,5 +1,5 @@
 use crate::AppState;
-use crate::cluster::ClusterManager;
+use crate::cluster::{ClusterManager, SlotRange};
 use crate::config::Cfg;
 use crate::metrics::Timer;
 use crate::redis::{
@@ -2094,87 +2094,36 @@ async fn handle_cluster_info(
     Ok(())
 }
 
+/// Redis CLUSTER SLOTS reply: one `[start, end, [ip, port, node_id]]` entry per range.
+fn cluster_slots_frame(ranges: &[SlotRange]) -> BytesFrame {
+    BytesFrame::Array(
+        ranges
+            .iter()
+            .map(|range| {
+                BytesFrame::Array(vec![
+                    BytesFrame::Integer(range.start as i64),
+                    BytesFrame::Integer(range.end as i64),
+                    BytesFrame::Array(vec![
+                        BytesFrame::BulkString(range.ip.clone().into()),
+                        BytesFrame::Integer(range.port as i64),
+                        BytesFrame::BulkString(range.node_id.clone().into()),
+                    ]),
+                ])
+            })
+            .collect(),
+    )
+}
+
 async fn handle_cluster_slots(
     stream: &mut TcpStream,
     state: &Arc<AppState>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(ref cluster_manager) = state.cluster_manager {
-        let local_slots = cluster_manager.get_local_slots().await;
-
-        // Build Redis CLUSTER SLOTS response
-        // Format: Array of [start_slot, end_slot, [master_ip, master_port]]
-        let mut slot_ranges = Vec::new();
-
-        if !local_slots.is_empty() {
-            let mut sorted_slots: Vec<u16> = local_slots.iter().copied().collect();
-            sorted_slots.sort();
-
-            let mut start = sorted_slots[0];
-            let mut end = sorted_slots[0];
-
-            for &slot in &sorted_slots[1..] {
-                if slot == end + 1 {
-                    end = slot;
-                } else {
-                    // Add completed range
-                    let advertise_addr = state
-                        .cfg
-                        .cluster
-                        .as_ref()
-                        .and_then(|c| c.advertise_addr.clone())
-                        .unwrap_or("127.0.0.1:6379".to_string());
-                    let parts: Vec<&str> = advertise_addr.split(':').collect();
-                    let ip = parts.first().cloned().unwrap_or("127.0.0.1").to_string();
-                    let port = parts
-                        .get(1)
-                        .and_then(|p| p.parse::<i64>().ok())
-                        .unwrap_or(6379);
-
-                    let range = BytesFrame::Array(vec![
-                        BytesFrame::Integer(start as i64),
-                        BytesFrame::Integer(end as i64),
-                        BytesFrame::Array(vec![
-                            BytesFrame::BulkString(ip.into()),
-                            BytesFrame::Integer(port),
-                        ]),
-                    ]);
-                    slot_ranges.push(range);
-                    start = slot;
-                    end = slot;
-                }
-            }
-
-            let advertise_addr = state
-                .cfg
-                .cluster
-                .as_ref()
-                .and_then(|c| c.advertise_addr.clone())
-                .unwrap_or("127.0.0.1:6379".to_string());
-            let parts: Vec<&str> = advertise_addr.split(':').collect();
-            let ip = parts.first().cloned().unwrap_or("127.0.0.1").to_string();
-            let port = parts
-                .get(1)
-                .and_then(|p| p.parse::<i64>().ok())
-                .unwrap_or(6379);
-
-            // Add the last range
-            let range = BytesFrame::Array(vec![
-                BytesFrame::Integer(start as i64),
-                BytesFrame::Integer(end as i64),
-                BytesFrame::Array(vec![
-                    BytesFrame::BulkString(ip.into()),
-                    BytesFrame::Integer(port),
-                ]),
-            ]);
-            slot_ranges.push(range);
-        }
-
-        let response = BytesFrame::Array(slot_ranges);
-        stream.write_all(&serialize_frame(&response)).await?;
+    let response = if let Some(ref cluster_manager) = state.cluster_manager {
+        cluster_slots_frame(&cluster_manager.get_cluster_slots().await)
     } else {
-        let response = BytesFrame::Error("ERR This instance has cluster support disabled".into());
-        stream.write_all(&serialize_frame(&response)).await?;
-    }
+        BytesFrame::Error("ERR This instance has cluster support disabled".into())
+    };
+    stream.write_all(&serialize_frame(&response)).await?;
     Ok(())
 }
 
@@ -2641,6 +2590,45 @@ mod tests {
     use tempfile::TempDir;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::{Duration, timeout};
+
+    #[test]
+    fn cluster_slots_frame_matches_redis_format() {
+        let ranges = [
+            SlotRange {
+                start: 0,
+                end: 8191,
+                node_id: "node-1".to_string(),
+                ip: "10.0.0.1".to_string(),
+                port: 6379,
+            },
+            SlotRange {
+                start: 8192,
+                end: 16383,
+                node_id: "node-2".to_string(),
+                ip: "10.0.0.2".to_string(),
+                port: 6380,
+            },
+        ];
+        let entry = |start, end, ip: &str, port, id: &str| {
+            BytesFrame::Array(vec![
+                BytesFrame::Integer(start),
+                BytesFrame::Integer(end),
+                BytesFrame::Array(vec![
+                    BytesFrame::BulkString(ip.to_string().into()),
+                    BytesFrame::Integer(port),
+                    BytesFrame::BulkString(id.to_string().into()),
+                ]),
+            ])
+        };
+        assert_eq!(
+            cluster_slots_frame(&ranges),
+            BytesFrame::Array(vec![
+                entry(0, 8191, "10.0.0.1", 6379, "node-1"),
+                entry(8192, 16383, "10.0.0.2", 6380, "node-2"),
+            ])
+        );
+        assert_eq!(cluster_slots_frame(&[]), BytesFrame::Array(vec![]));
+    }
 
     #[test]
     fn expiry_rounds_now_up_so_a_ttl_is_never_cut_short() {
