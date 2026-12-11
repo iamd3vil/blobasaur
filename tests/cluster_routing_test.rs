@@ -1,6 +1,8 @@
 //! End-to-end tests for cluster slot routing (local, MOVED, and CLUSTERDOWN).
 
+use std::future::Future;
 use std::net::{SocketAddr, UdpSocket};
+use std::pin::Pin;
 use std::time::Duration;
 
 use blobasaur::cluster::{CLUSTERDOWN_HASH_SLOT_NOT_SERVED, ClusterManager};
@@ -100,6 +102,12 @@ impl ClusterServer {
         client.send(&request(parts)).await;
         client.bulk_opt().await
     }
+
+    async fn call_value(&self, parts: &[&[u8]]) -> String {
+        let mut client = self.connect().await;
+        client.send(&request(parts)).await;
+        client.value().await
+    }
 }
 
 fn request(parts: &[&[u8]]) -> Vec<u8> {
@@ -137,6 +145,33 @@ impl Client {
         self.0.read_exact(&mut data).await.unwrap();
         data.truncate(len);
         Some(data)
+    }
+
+    /// Read one RESP reply of any type, rendered compactly
+    /// (e.g. `[[0,8191,[127.0.0.1,6401,node-a]]]`) for easy comparison.
+    fn value(&mut self) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+        Box::pin(async move {
+            let header = self.line().await.expect("RESP header");
+            let (kind, rest) = header.split_at(1);
+            match kind {
+                "*" => {
+                    let len: usize = rest.parse().unwrap();
+                    let mut items = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        items.push(self.value().await);
+                    }
+                    format!("[{}]", items.join(","))
+                }
+                "$" => {
+                    let len: usize = rest.parse().unwrap();
+                    let mut data = vec![0; len + 2];
+                    self.0.read_exact(&mut data).await.unwrap();
+                    data.truncate(len);
+                    String::from_utf8(data).unwrap()
+                }
+                _ => rest.to_string(),
+            }
+        })
     }
 }
 
@@ -372,6 +407,26 @@ async fn known_peer_slot_still_returns_moved() {
         "node-a (gossip {}) did not discover node-b (gossip {})",
         node_a.gossip_port, node_b.gossip_port
     );
+
+    // Once both nodes know each other, each reports the full slot map.
+    let expected_slots = format!(
+        "[[0,8191,[127.0.0.1,{},node-a]],[8192,16383,[127.0.0.1,{},node-b]]]",
+        node_a.addr.port(),
+        node_b.addr.port()
+    );
+    let mut slots = (String::new(), String::new());
+    for _ in 0..50 {
+        slots = (
+            node_a.call_value(&[b"CLUSTER", b"SLOTS"]).await,
+            node_b.call_value(&[b"CLUSTER", b"SLOTS"]).await,
+        );
+        if slots.0 == expected_slots && slots.1 == expected_slots {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(slots.0, expected_slots, "CLUSTER SLOTS on node-a");
+    assert_eq!(slots.1, expected_slots, "CLUSTER SLOTS on node-b");
 
     let expected_moved = format!("-MOVED 9706 {}", node_b.addr);
     assert_eq!(

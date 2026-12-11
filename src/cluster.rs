@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -494,8 +494,10 @@ impl ClusterManager {
     /// contiguous ranges sorted by start slot, for CLUSTER SLOTS.
     pub async fn get_cluster_slots(&self) -> Vec<SlotRange> {
         let (local_ip, local_port) = local_endpoint(&self.config, self.local_addr);
-        let local_slots = self.local_slots.read().await;
+        // Lock `nodes` before `local_slots`, the same order as
+        // `get_cluster_nodes` and `get_cluster_info`, so the two can't deadlock.
         let nodes = self.nodes.read().await;
+        let local_slots = self.local_slots.read().await;
 
         let mut ranges: Vec<SlotRange> = contiguous_runs(&local_slots)
             .into_iter()
@@ -520,7 +522,9 @@ impl ClusterManager {
                     }),
             );
         }
-        ranges.sort_by_key(|r| (r.start, r.end));
+        // Break ties on node ID so the order doesn't depend on HashMap
+        // iteration if two nodes briefly claim the same range.
+        ranges.sort_by(|a, b| (a.start, a.end, &a.node_id).cmp(&(b.start, b.end, &b.node_id)));
         ranges
     }
 
@@ -666,8 +670,13 @@ impl ClusterManager {
 /// an unspecified IP reported as 127.0.0.1.
 fn local_endpoint(config: &ClusterConfig, local_addr: SocketAddr) -> (String, u16) {
     if let Some(ref advertise_addr) = config.advertise_addr {
-        if let Some((ip, port)) = advertise_addr.split_once(':') {
-            (ip.to_string(), port.parse().unwrap_or(local_addr.port()))
+        // `ip:port` first, so `[::1]:6379` isn't split on its first colon.
+        if let Ok(addr) = advertise_addr.parse::<SocketAddr>() {
+            (addr.ip().to_string(), addr.port())
+        } else if let Ok(ip) = advertise_addr.parse::<IpAddr>() {
+            (ip.to_string(), local_addr.port())
+        } else if let Some((host, port)) = advertise_addr.rsplit_once(':') {
+            (host.to_string(), port.parse().unwrap_or(local_addr.port()))
         } else {
             (advertise_addr.clone(), local_addr.port())
         }
@@ -736,6 +745,36 @@ mod tests {
         );
         assert_eq!(gossip_advertise_addr(None, gossip), gossip);
         assert_eq!(gossip_advertise_addr(Some("not-an-addr"), gossip), gossip);
+    }
+
+    #[test]
+    fn local_endpoint_parses_every_advertise_addr_form() {
+        let config = |advertise: Option<&str>| ClusterConfig {
+            enabled: true,
+            node_id: "node-a".to_string(),
+            seeds: vec![],
+            port: 7001,
+            slots: None,
+            slot_ranges: None,
+            gossip_interval_ms: None,
+            advertise_addr: advertise.map(str::to_string),
+        };
+        let bound: SocketAddr = "0.0.0.0:6379".parse().unwrap();
+        let endpoint = |advertise| local_endpoint(&config(advertise), bound);
+        let pair = |ip: &str, port| (ip.to_string(), port);
+
+        assert_eq!(endpoint(Some("10.0.0.5:6381")), pair("10.0.0.5", 6381));
+        assert_eq!(endpoint(Some("[::1]:6381")), pair("::1", 6381));
+        assert_eq!(endpoint(Some("::1")), pair("::1", 6379));
+        assert_eq!(endpoint(Some("10.0.0.5")), pair("10.0.0.5", 6379));
+        assert_eq!(endpoint(Some("redis-a:6381")), pair("redis-a", 6381));
+        assert_eq!(endpoint(Some("redis-a")), pair("redis-a", 6379));
+        // Unset: the bound address, with an unspecified IP shown as loopback.
+        assert_eq!(endpoint(None), pair("127.0.0.1", 6379));
+        assert_eq!(
+            local_endpoint(&config(None), "10.0.0.7:6390".parse().unwrap()),
+            pair("10.0.0.7", 6390)
+        );
     }
 
     #[test]
@@ -996,6 +1035,28 @@ mod tests {
                 range(16383, 16383, "node-b", "10.0.0.2", 6379),
             ]
         );
+
+        // Two nodes briefly claiming the same range are ordered by node ID,
+        // not by HashMap iteration order.
+        for id in ["node-d", "node-c"] {
+            manager.nodes.write().await.insert(
+                id.to_string(),
+                ClusterNode {
+                    id: id.to_string(),
+                    addr: "10.0.0.3:6379".parse().unwrap(),
+                    slots: (300..=399).collect(),
+                    _state: "master".to_string(),
+                },
+            );
+        }
+        let ids: Vec<String> = manager
+            .get_cluster_slots()
+            .await
+            .into_iter()
+            .filter(|r| r.start == 300)
+            .map(|r| r.node_id)
+            .collect();
+        assert_eq!(ids, ["node-c", "node-d"]);
 
         // Without peers, only the local ranges are listed.
         manager.nodes.write().await.clear();
