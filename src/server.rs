@@ -694,6 +694,17 @@ async fn handle_set(
     let shard_index = state.get_shard(&key);
     let sender = &state.shard_senders[shard_index];
 
+    // An EXAT already past leaves no key, as in Redis and HSETEX: delete it
+    // rather than store a dead row that counts as a key until cleanup. EX and
+    // PX are at least a second away, and SET doesn't parse PXAT.
+    if let Some(ExpireOption::ExAt(deadline)) = expire_option
+        && deadline <= chrono::Utc::now().timestamp()
+    {
+        let response = delete_blob(state, key, shard_index).await;
+        stream.write_all(&serialize_frame(&response)).await?;
+        return Ok(());
+    }
+
     let value_len = value.len() as f64;
     let value = compress_if_enabled(state, value).await?;
     let stored_len = value.len() as f64;
@@ -816,6 +827,55 @@ async fn handle_set(
     }
 
     Ok(())
+}
+
+/// Deletes `key` for a SET whose expiry has already passed, replying OK, as
+/// [`delete_hash_field`] does for HSETEX. In async mode reads see the key as
+/// gone until the delete commits.
+async fn delete_blob(state: &Arc<AppState>, key: String, shard_index: usize) -> BytesFrame {
+    let sender = &state.shard_senders[shard_index];
+
+    if state.cfg.async_write.unwrap_or(false) {
+        let token = shard_manager::next_pending_token();
+        let operation = ShardWriteOperation::DeleteAsync {
+            key: key.clone(),
+            token,
+        };
+        let pending = Pending::Deleted(token);
+        if shard_manager::queue_pending(&state.inflight_cache, sender, key, pending, operation)
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                "Failed to send ASYNC DELETE operation to shard {}",
+                shard_index
+            );
+            return BytesFrame::Error("ERR internal error".into());
+        }
+    } else {
+        let (responder_tx, responder_rx) = oneshot::channel();
+        let operation = ShardWriteOperation::Delete {
+            key,
+            responder: responder_tx,
+        };
+        if sender.send(operation).await.is_err() {
+            tracing::error!("Failed to send DELETE operation to shard {}", shard_index);
+            return BytesFrame::Error("ERR internal error".into());
+        }
+        match responder_rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::error!("Shard writer failed for DELETE: {}", e);
+                return BytesFrame::Error("ERR database error".into());
+            }
+            Err(_) => {
+                tracing::error!("Shard writer task cancelled or panicked for DELETE");
+                return BytesFrame::Error("ERR internal error".into());
+            }
+        }
+    }
+    state.metrics.record_storage_operation();
+    BytesFrame::SimpleString("OK".into())
 }
 
 async fn handle_del_multiple(
@@ -5781,14 +5841,17 @@ mod tests {
         for async_write in [false, true] {
             let ctx = TestContext::new(async_write).await;
             let set = |parts: &'static [&'static str]| run_request(&ctx, parts);
+            // Expiries are compared as stored: a TTL read can be a second
+            // short if the clock ticks between setting and reading it.
             let at = unix_in(100);
             assert_simple_string(
                 run_request(&ctx, &["SET", "a", "v", "EXAT", &at]).await,
                 "OK",
             );
-            assert!((99..=100).contains(&ttl_of(&ctx, "a").await));
+            let at = Some(at.parse().unwrap());
+            assert_eq!(stored_expiry(&ctx, "a").await, at);
             assert_simple_string(set(&["SET", "a", "w", "KEEPTTL"]).await, "OK");
-            assert!((99..=100).contains(&ttl_of(&ctx, "a").await));
+            assert_eq!(stored_expiry(&ctx, "a").await, at);
             assert_bulk_string(set(&["GET", "a"]).await, b"w");
             // A SET without an expiry option still clears it.
             assert_simple_string(set(&["SET", "a", "x"]).await, "OK");
@@ -5806,7 +5869,7 @@ mod tests {
                 run_request(&ctx, &["SET", "c", "w", "EXAT", &at]).await,
                 "OK",
             );
-            assert!((49..=50).contains(&ttl_of(&ctx, "c").await));
+            assert_eq!(stored_expiry(&ctx, "c").await, Some(at.parse().unwrap()));
 
             // An EXAT in the past is accepted and leaves no key.
             let at = unix_in(-10);
@@ -5834,6 +5897,40 @@ mod tests {
             assert_simple_string(set(&["SET", "g", "w", "KEEPTTL"]).await, "OK");
             assert_eq!(ttl_of(&ctx, "g").await, -1);
             assert_bulk_string(set(&["GET", "g"]).await, b"w");
+            ctx.shutdown().await;
+        }
+    }
+
+    /// A SET whose EXAT has passed deletes the key, as HSETEX does, instead
+    /// of storing a dead row that counts as a key until cleanup runs.
+    #[tokio::test]
+    async fn set_with_past_exat_deletes_the_key() {
+        for async_write in [false, true] {
+            let ctx = TestContext::new(async_write).await;
+            let rows = || async {
+                let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM blobs")
+                    .fetch_one(&ctx.state.db_pools[0])
+                    .await
+                    .unwrap();
+                rows
+            };
+            assert_simple_string(run_request(&ctx, &["SET", "k", "v"]).await, "OK");
+            wait_for_commit(&ctx.state.inflight_cache, "k").await;
+            assert_eq!((rows().await, ctx.state.total_key_count()), (1, 1));
+
+            // An existing key, then a missing one.
+            for key in ["k", "missing"] {
+                let at = unix_in(-10);
+                let frame = run_request(&ctx, &["SET", key, "w", "EXAT", &at]).await;
+                assert_simple_string(frame, "OK");
+                assert_null(run_request(&ctx, &["GET", key]).await);
+                wait_for_commit(&ctx.state.inflight_cache, key).await;
+                assert_eq!(
+                    (rows().await, ctx.state.total_key_count()),
+                    (0, 0),
+                    "async_write={async_write} key={key}"
+                );
+            }
             ctx.shutdown().await;
         }
     }
