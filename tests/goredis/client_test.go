@@ -119,6 +119,45 @@ func TestTTL(t *testing.T) {
 	})
 }
 
+func TestSetExpiryOptions(t *testing.T) {
+	forEachProtocol(t, func(t *testing.T, rdb *redis.Client, p string) {
+		ttlIn := func(what, key string, low, high time.Duration) {
+			t.Helper()
+			// TTL reads committed data, so in async mode wait for the write.
+			waitFor(t, what, func() bool {
+				ttl := rdb.TTL(ctx, key).Val()
+				return ttl > low && ttl <= high
+			})
+		}
+		noTTL := func(what, key string) {
+			t.Helper()
+			waitFor(t, what, func() bool { return rdb.TTL(ctx, key).Val() == -1 })
+		}
+
+		at := time.Now().Add(100 * time.Second)
+		expect(t, "SET EXAT", rdb.SetArgs(ctx, p+"k", "v", redis.SetArgs{ExpireAt: at}), "OK")
+		ttlIn("TTL after EXAT", p+"k", 95*time.Second, 100*time.Second)
+		expect(t, "SET KEEPTTL", rdb.Set(ctx, p+"k", "w", redis.KeepTTL), "OK")
+		expect(t, "GET after KEEPTTL", rdb.Get(ctx, p+"k"), "w")
+		ttlIn("TTL after KEEPTTL", p+"k", 95*time.Second, 100*time.Second)
+		expect(t, "SET", rdb.Set(ctx, p+"k", "x", 0), "OK")
+		noTTL("TTL after SET", p+"k")
+
+		expect(t, "SET KEEPTTL missing",
+			rdb.SetArgs(ctx, p+"new", "v", redis.SetArgs{KeepTTL: true}), "OK")
+		expect(t, "GET after KEEPTTL missing", rdb.Get(ctx, p+"new"), "v")
+		noTTL("TTL after KEEPTTL missing", p+"new")
+
+		past := time.Now().Add(-10 * time.Second)
+		expect(t, "SET EXAT past", rdb.SetArgs(ctx, p+"past", "v", redis.SetArgs{ExpireAt: past}), "OK")
+		checkNil(t, "GET after EXAT past", rdb.Get(ctx, p+"past").Err())
+
+		if err := rdb.Do(ctx, "SET", p+"k", "v", "EX", "10", "KEEPTTL").Err(); err == nil {
+			t.Fatal("SET EX KEEPTTL should be rejected")
+		}
+	})
+}
+
 func TestHashes(t *testing.T) {
 	forEachProtocol(t, func(t *testing.T, rdb *redis.Client, p string) {
 		ns := namespace(p)

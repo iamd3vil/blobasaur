@@ -80,7 +80,7 @@ async fn test_set_command_integration() {
         RedisCommand::Set {
             key: "mykey".to_string(),
             value: Bytes::from_static(b"hello world"),
-            ttl_seconds: None
+            expire_option: None
         }
     );
 }
@@ -222,11 +222,11 @@ async fn test_multiple_commands_pipelined() {
             RedisCommand::Set {
                 key,
                 value,
-                ttl_seconds,
+                expire_option,
             } => {
                 assert_eq!(key, "key2");
                 assert_eq!(value, Bytes::from_static(b"value"));
-                assert_eq!(ttl_seconds, None);
+                assert_eq!(expire_option, None);
             }
             RedisCommand::Del { keys } => assert_eq!(keys, vec!["key3"]),
             _ => panic!("Unexpected command"),
@@ -248,11 +248,11 @@ async fn test_binary_data_handling() {
         RedisCommand::Set {
             key,
             value,
-            ttl_seconds,
+            expire_option,
         } => {
             assert_eq!(key, "binary");
             assert_eq!(value, Bytes::copy_from_slice(binary_data));
-            assert_eq!(ttl_seconds, None);
+            assert_eq!(expire_option, None);
         }
         _ => panic!("Expected SET command"),
     }
@@ -279,11 +279,11 @@ async fn test_large_key_and_value() {
         RedisCommand::Set {
             key,
             value,
-            ttl_seconds,
+            expire_option,
         } => {
             assert_eq!(key, large_key);
             assert_eq!(value, Bytes::from(large_value.into_bytes()));
-            assert_eq!(ttl_seconds, None);
+            assert_eq!(expire_option, None);
         }
         _ => panic!("Expected SET command"),
     }
@@ -300,11 +300,11 @@ async fn test_empty_values() {
         RedisCommand::Set {
             key,
             value,
-            ttl_seconds,
+            expire_option,
         } => {
             assert_eq!(key, "empty");
             assert_eq!(value, Bytes::new());
-            assert_eq!(ttl_seconds, None);
+            assert_eq!(expire_option, None);
         }
         _ => panic!("Expected SET command"),
     }
@@ -443,11 +443,11 @@ async fn test_set_with_ttl_integration() {
         RedisCommand::Set {
             key,
             value,
-            ttl_seconds,
+            expire_option,
         } => {
             assert_eq!(key, "ttl_test");
             assert_eq!(value, Bytes::from_static(b"value"));
-            assert_eq!(ttl_seconds, Some(60));
+            assert_eq!(expire_option, Some(ExpireOption::Ex(60)));
         }
         _ => panic!("Expected SET command with TTL"),
     }
@@ -461,11 +461,11 @@ async fn test_set_with_ttl_integration() {
         RedisCommand::Set {
             key,
             value,
-            ttl_seconds,
+            expire_option,
         } => {
             assert_eq!(key, "ttl_test");
             assert_eq!(value, Bytes::from_static(b"value"));
-            assert_eq!(ttl_seconds, Some(60)); // 60000ms = 60s
+            assert_eq!(expire_option, Some(ExpireOption::Px(60000)));
         }
         _ => panic!("Expected SET command with TTL"),
     }
