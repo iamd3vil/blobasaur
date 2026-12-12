@@ -458,22 +458,23 @@ impl ClusterManager {
         let nodes = self.nodes.read().await;
         let local_slots = self.local_slots.read().await;
 
-        // Add local node
-        let local_slots_ranges = Self::slots_to_ranges(&local_slots);
-        let local_info = format!(
-            "{} {} myself,master - 0 0 0 connected {}",
-            self.node_id, self.advertised_redis_addr, local_slots_ranges
+        // A trailing space would be parsed as an empty slot by redis-py.
+        let mut add_node = |id: &str, addr: SocketAddr, flags: &str, slots: &HashSet<u16>| {
+            let mut line = format!("{id} {addr} {flags} - 0 0 0 connected");
+            if !slots.is_empty() {
+                line.push(' ');
+                line.push_str(&Self::slots_to_ranges(slots));
+            }
+            result.push(line);
+        };
+        add_node(
+            &self.node_id,
+            self.advertised_redis_addr,
+            "myself,master",
+            &local_slots,
         );
-        result.push(local_info);
-
-        // Add other nodes
         for node in nodes.values() {
-            let slots_ranges = Self::slots_to_ranges(&node.slots);
-            let node_info = format!(
-                "{} {} master - 0 0 0 connected {}",
-                node.id, node.addr, slots_ranges
-            );
-            result.push(node_info);
+            add_node(&node.id, node.addr, "master", &node.slots);
         }
 
         format!("{}\n", result.join("\n"))
@@ -538,12 +539,24 @@ impl ClusterManager {
         let total_nodes = nodes.len() + 1; // +1 for local node
         let local_slots = self.local_slots.read().await;
 
-        let mut total_assigned_slots = local_slots.len();
-        for node in nodes.values() {
-            total_assigned_slots += node.slots.len();
+        // Gossip can temporarily contain overlapping claims. Counting claims
+        // instead of distinct slots can hide a gap in the slot map.
+        let mut assigned = vec![false; REDIS_CLUSTER_SLOTS as usize];
+        let mut cluster_size = 0;
+        let mut conflict = false;
+        for slots in std::iter::once(&*local_slots).chain(nodes.values().map(|node| &node.slots)) {
+            if !slots.is_empty() {
+                cluster_size += 1;
+            }
+            for &slot in slots {
+                if let Some(seen) = assigned.get_mut(slot as usize) {
+                    conflict |= *seen;
+                    *seen = true;
+                }
+            }
         }
-
-        let cluster_state = if total_assigned_slots == REDIS_CLUSTER_SLOTS as usize {
+        let total_assigned_slots = assigned.iter().filter(|&&seen| seen).count();
+        let cluster_state = if !conflict && total_assigned_slots == REDIS_CLUSTER_SLOTS as usize {
             "ok"
         } else {
             "fail"
@@ -561,7 +574,7 @@ impl ClusterManager {
              cluster_my_epoch:1\n\
              cluster_stats_messages_sent:0\n\
              cluster_stats_messages_received:0\n",
-            cluster_state, total_assigned_slots, total_assigned_slots, total_nodes, total_nodes
+            cluster_state, total_assigned_slots, total_assigned_slots, total_nodes, cluster_size
         )
     }
 
@@ -967,6 +980,42 @@ mod tests {
             advertised_redis_addr: "127.0.0.1:6401".parse().unwrap(),
             namespace_strategy: NamespaceDistributionStrategy::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn cluster_metadata_counts_distinct_slots_and_only_primaries_with_slots() {
+        let manager = make_test_manager(0..16383);
+        manager.nodes.write().await.insert(
+            "node-b".to_string(),
+            ClusterNode {
+                id: "node-b".to_string(),
+                addr: "10.0.0.2:6379".parse().unwrap(),
+                slots: HashSet::from([0]),
+                _state: "master".to_string(),
+            },
+        );
+        let info = manager.get_cluster_info().await;
+        assert!(info.contains("cluster_state:fail\n"));
+        assert!(info.contains("cluster_slots_assigned:16383\n"));
+        manager
+            .nodes
+            .write()
+            .await
+            .get_mut("node-b")
+            .unwrap()
+            .slots
+            .clear();
+        manager.local_slots.write().await.insert(16383);
+        let info = manager.get_cluster_info().await;
+        assert!(info.contains("cluster_state:ok\n"));
+        assert!(info.contains("cluster_known_nodes:2\n"));
+        assert!(info.contains("cluster_size:1\n"));
+        assert!(
+            manager
+                .get_cluster_nodes()
+                .await
+                .contains("node-b 10.0.0.2:6379 master - 0 0 0 connected\n")
+        );
     }
 
     #[tokio::test]

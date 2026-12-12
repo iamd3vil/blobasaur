@@ -604,3 +604,74 @@ async fn command_rejects_invalid_requests() {
         );
     }
 }
+
+#[tokio::test]
+async fn client_metadata_is_per_connection_and_rejects_unsupported_features() {
+    let server = start(None).await;
+    let mut client = server.connect().await;
+    client.send(&request(&[b"client", b"id"])).await;
+    let reply = client.line().await.unwrap();
+    let id = reply.strip_prefix(':').unwrap().parse::<i64>().unwrap();
+    assert!(id > 0);
+    assert_ne!(server.call(&[b"CLIENT", b"ID"]).await, Some(reply));
+
+    client
+        .send(&request(&[b"CLIENT", b"SETINFO", b"lib-ver", b"1.0"]))
+        .await;
+    assert_eq!(client.line().await.as_deref(), Some("+OK"));
+    let invalid: &[&[&[u8]]] = &[
+        &[b"CLIENT"],
+        &[b"CLIENT", b"TRACKING", b"ON"],
+        &[b"CLIENT", b"ID", b"extra"],
+        &[b"CLIENT", b"SETINFO", b"lib-ver", b"oops name=a"],
+        &[b"CLIENT", b"SETINFO", b"bad", b"value"],
+        &[b"HELLO", b"2", b"AUTH", b"default", b"password"],
+        &[b"HELLO", b"2", b"SETNAME", b"bad name"],
+        &[b"CLUSTER", b"SLOTS", b"extra"],
+        &[b"QUIT", b"extra"],
+    ];
+    for args in invalid {
+        client.send(&request(args)).await;
+        let reply = client.line().await.unwrap();
+        assert!(reply.starts_with("-ERR "), "{args:?} returned {reply}");
+    }
+    client
+        .send(&request(&[b"HELLO", b"3", b"SETNAME", b"ignored"]))
+        .await;
+    assert!(client.line().await.unwrap().starts_with("-NOPROTO "));
+    client.send(&request(&[b"CLIENT", b"INFO"])).await;
+    let info = String::from_utf8(client.bulk().await).unwrap();
+    assert!(info.starts_with(&format!("id={id} ")));
+    assert!(info.contains(" name= "));
+    assert!(info.contains("lib-ver=1.0\n"));
+}
+
+#[tokio::test]
+async fn info_filters_sections_and_reports_live_server_values() {
+    let server = start(None).await;
+    let mut client = server.connect().await;
+    client
+        .send(&request(&[b"INFO", b"Server", b"CLUSTER"]))
+        .await;
+    let info = String::from_utf8(client.bulk().await).unwrap();
+    assert!(info.contains("redis_mode:standalone\r\n"));
+    assert!(info.contains(&format!("tcp_port:{}\r\n", server.addr.port())));
+    assert!(info.contains("cluster_enabled:0\r\n"));
+    assert!(!info.contains("# Keyspace"));
+    client.send(&request(&[b"INFO", b"nonexistent"])).await;
+    assert!(client.bulk().await.is_empty());
+    client.send(&request(&[b"INFO", b"stats"])).await;
+    let stats = String::from_utf8(client.bulk().await).unwrap();
+    assert!(stats.contains("total_connections_received:2\r\n"));
+    // The startup PING and two completed INFO calls.
+    assert!(stats.contains("total_commands_processed:3\r\n"));
+}
+
+#[tokio::test]
+async fn ping_echoes_arbitrary_bytes() {
+    let server = start(None).await;
+    let mut client = server.connect().await;
+    let payload = b"\xff\0\r\n";
+    client.send(&request(&[b"PING", payload])).await;
+    assert_eq!(client.bulk().await, payload);
+}

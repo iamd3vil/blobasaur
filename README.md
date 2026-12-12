@@ -410,12 +410,16 @@ Use namespaces to organize data into logical groups.
 
 ### Using Redis Clients
 
-Any Redis client works with Blobasaur:
+Blobasaur speaks RESP2. Use `protocol=2` with redis-py to skip RESP3 negotiation.
+
+`HELLO 2`, `CLIENT ID` and `CLIENT INFO` report the same connection ID. Clients can set a connection name with `HELLO 2 SETNAME` or `CLIENT SETNAME` and register library metadata with `CLIENT SETINFO LIB-NAME` and `LIB-VER`. Unsupported subcommands such as `CLIENT TRACKING` return an error.
+
+`INFO` supports `server`, `stats`, `replication`, `cluster`, `keyspace` and `blobasaur`. The numeric `redis_version` matches Blobasaur’s own version. Use `COMMAND INFO` to check which commands are available.
 
 ```python
 # Python example
 import redis
-r = redis.Redis(host='localhost', port=6379)
+r = redis.Redis(host='localhost', port=6379, protocol=2)
 r.set('mykey', 'myvalue')
 value = r.get('mykey')
 

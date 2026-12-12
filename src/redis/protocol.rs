@@ -104,10 +104,10 @@ pub enum RedisCommand {
         fields: Vec<String>,
     },
     Ping {
-        message: Option<String>,
+        message: Option<Bytes>,
     },
     Info {
-        section: Option<String>,
+        sections: Vec<String>,
     },
     Command,
     CommandCount,
@@ -141,12 +141,14 @@ pub enum RedisCommand {
     },
     Hello {
         protover: Option<u64>,
+        setname: Option<String>,
     },
-    Client {
-        subcommand: String,
-    },
+    ClientId,
+    ClientInfo,
     ClientGetName,
-    ClientSetName(Bytes),
+    ClientSetName(String),
+    ClientSetLibName(String),
+    ClientSetLibVer(String),
     Quit,
     Unknown(String),
 }
@@ -182,7 +184,10 @@ impl RedisCommand {
             RedisCommand::Expire { .. } => "EXPIRE".to_string(),
             RedisCommand::BlobasaurVacuum { .. } => "BLOBASAUR.VACUUM".to_string(),
             RedisCommand::Hello { .. } => "HELLO".to_string(),
-            RedisCommand::Client { .. }
+            RedisCommand::ClientId
+            | RedisCommand::ClientInfo
+            | RedisCommand::ClientSetLibName(_)
+            | RedisCommand::ClientSetLibVer(_)
             | RedisCommand::ClientGetName
             | RedisCommand::ClientSetName(_) => "CLIENT".to_string(),
             RedisCommand::Quit => "QUIT".to_string(),
@@ -437,21 +442,16 @@ fn parse_command_array(elements: Vec<BytesFrame>) -> Result<RedisCommand, ParseE
                     "wrong number of arguments for 'ping' command".into(),
                 ));
             }
-            let message = if elements.len() > 1 {
-                Some(extract_string(&elements[1])?)
-            } else {
-                None
-            };
-            Ok(RedisCommand::Ping { message })
+            Ok(RedisCommand::Ping {
+                message: elements.get(1).map(extract_bytes).transpose()?,
+            })
         }
-        "INFO" => {
-            let section = if elements.len() > 1 {
-                Some(extract_string(&elements[1])?)
-            } else {
-                None
-            };
-            Ok(RedisCommand::Info { section })
-        }
+        "INFO" => Ok(RedisCommand::Info {
+            sections: elements[1..]
+                .iter()
+                .map(extract_string)
+                .collect::<Result<_, _>>()?,
+        }),
         "COMMAND" => {
             let Some(subcommand) = elements.get(1) else {
                 return Ok(RedisCommand::Command);
@@ -684,6 +684,12 @@ fn parse_command_array(elements: Vec<BytesFrame>) -> Result<RedisCommand, ParseE
             }
             let subcommand = extract_string(&elements[1])?.to_uppercase();
             match subcommand.as_str() {
+                "NODES" | "INFO" | "SLOTS" if elements.len() != 2 => {
+                    Err(ParseError::Invalid(format!(
+                        "wrong number of arguments for 'cluster|{}' command",
+                        subcommand.to_ascii_lowercase()
+                    )))
+                }
                 "NODES" => Ok(RedisCommand::ClusterNodes),
                 "INFO" => Ok(RedisCommand::ClusterInfo),
                 "SLOTS" => Ok(RedisCommand::ClusterSlots),
@@ -774,35 +780,67 @@ fn parse_command_array(elements: Vec<BytesFrame>) -> Result<RedisCommand, ParseE
             } else {
                 None
             };
-            Ok(RedisCommand::Hello { protover })
-        }
-        "CLIENT" => {
-            let subcommand = if elements.len() > 1 {
-                extract_string(&elements[1])?.to_uppercase()
-            } else {
-                String::new()
-            };
-            match subcommand.as_str() {
-                "GETNAME" if elements.len() == 2 => Ok(RedisCommand::ClientGetName),
-                "SETNAME" if elements.len() == 3 => {
-                    let name = extract_bytes(&elements[2])?;
-                    if !name.iter().all(u8::is_ascii_graphic) {
+            // Unsupported protocol versions must still get NOPROTO, even
+            // when the client includes options in the handshake.
+            let setname = if protover == Some(2) && elements.len() > 2 {
+                match &elements[2..] {
+                    [option, name] if extract_bytes(option)?.eq_ignore_ascii_case(b"SETNAME") => {
+                        Some(client_attribute(name)?)
+                    }
+                    _ => {
                         return Err(ParseError::Invalid(
-                            "Client names cannot contain spaces, newlines or special characters."
-                                .into(),
+                            "unsupported HELLO option or syntax error".into(),
                         ));
                     }
-                    Ok(RedisCommand::ClientSetName(name))
                 }
-                "SETNAME" | "GETNAME" => Err(ParseError::Invalid(format!(
-                    "wrong number of arguments for 'client|{}' command",
-                    subcommand.to_ascii_lowercase()
-                ))),
-                _ => Ok(RedisCommand::Client { subcommand }),
-            }
+            } else {
+                None
+            };
+            Ok(RedisCommand::Hello { protover, setname })
         }
-        "QUIT" => Ok(RedisCommand::Quit),
+        "CLIENT" => parse_client(&elements[1..]),
+        "QUIT" if elements.len() == 1 => Ok(RedisCommand::Quit),
+        "QUIT" => Err(ParseError::Invalid(
+            "wrong number of arguments for 'quit' command".into(),
+        )),
         _ => Ok(RedisCommand::Unknown(command_name)),
+    }
+}
+
+// CLIENT INFO uses space-separated key=value pairs on one line.
+fn client_attribute(arg: &BytesFrame) -> Result<String, ParseError> {
+    let value = extract_string(arg)?;
+    if !value.as_bytes().iter().all(u8::is_ascii_graphic) {
+        return Err(ParseError::Invalid(
+            "Client attributes cannot contain spaces, newlines or special characters.".into(),
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_client(args: &[BytesFrame]) -> Result<RedisCommand, ParseError> {
+    let Some((subcommand, args)) = args.split_first() else {
+        return Err(ParseError::Invalid(
+            "wrong number of arguments for 'client' command".into(),
+        ));
+    };
+    let subcommand = extract_string(subcommand)?.to_ascii_lowercase();
+    match (subcommand.as_str(), args) {
+        ("id", []) => Ok(RedisCommand::ClientId),
+        ("info", []) => Ok(RedisCommand::ClientInfo),
+        ("getname", []) => Ok(RedisCommand::ClientGetName),
+        ("setname", [name]) => Ok(RedisCommand::ClientSetName(client_attribute(name)?)),
+        ("setinfo", [attr, value]) => match extract_string(attr)?.to_ascii_lowercase().as_str() {
+            "lib-name" => Ok(RedisCommand::ClientSetLibName(client_attribute(value)?)),
+            "lib-ver" => Ok(RedisCommand::ClientSetLibVer(client_attribute(value)?)),
+            _ => Err(ParseError::Invalid(
+                "unknown CLIENT SETINFO attribute".into(),
+            )),
+        },
+        ("id" | "info" | "getname" | "setname" | "setinfo", _) => Err(ParseError::Invalid(
+            format!("wrong number of arguments for 'client|{subcommand}' command"),
+        )),
+        _ => Err(ParseError::Invalid("unknown CLIENT subcommand".into())),
     }
 }
 
@@ -1804,7 +1842,7 @@ mod tests {
         assert_eq!(
             command,
             RedisCommand::Ping {
-                message: Some("hello".to_string())
+                message: Some("hello".into())
             }
         );
     }
@@ -1815,7 +1853,7 @@ mod tests {
         let input = b"*1\r\n$4\r\nINFO\r\n";
         let (resp, _) = parse_resp_with_remaining(input).unwrap();
         let command = parse_command(resp).unwrap();
-        assert_eq!(command, RedisCommand::Info { section: None });
+        assert_eq!(command, RedisCommand::Info { sections: vec![] });
 
         // INFO with section
         let input = b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n";
@@ -1824,7 +1862,7 @@ mod tests {
         assert_eq!(
             command,
             RedisCommand::Info {
-                section: Some("server".to_string())
+                sections: vec!["server".to_string()]
             }
         );
     }

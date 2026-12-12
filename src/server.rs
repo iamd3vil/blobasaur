@@ -15,6 +15,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use futures::FutureExt;
 use redis_protocol::resp2::types::BytesFrame;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -260,6 +261,14 @@ fn release_large_buffer(buffer: &mut BytesMut, grown_to: &mut usize) {
     }
 }
 
+#[derive(Default)]
+struct ClientState {
+    id: i64,
+    name: String,
+    lib_name: String,
+    lib_ver: String,
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     state: Arc<AppState>,
@@ -268,7 +277,10 @@ async fn handle_connection(
     let max_request_size = state.cfg.max_request_size();
     let mut buffer = BytesMut::with_capacity(READ_CHUNK);
     let mut grown_to = READ_CHUNK;
-    let mut client_name = None;
+    let mut client = ClientState {
+        id: state.connections_received.fetch_add(1, Ordering::Relaxed) + 1,
+        ..Default::default()
+    };
 
     loop {
         // Run every complete request already buffered before reading more.
@@ -296,7 +308,7 @@ async fn handle_connection(
                 Ok(command) => {
                     let quit = matches!(command, RedisCommand::Quit);
                     if let Err(e) =
-                        handle_redis_command(&mut stream, &state, &mut client_name, command).await
+                        handle_redis_command(&mut stream, &state, &mut client, command).await
                     {
                         tracing::error!("Error handling command: {}", e);
                         return Err(e);
@@ -374,15 +386,16 @@ struct ShardVacuumDispatchResult {
 async fn handle_redis_command(
     stream: &mut TcpStream,
     state: &Arc<AppState>,
-    client_name: &mut Option<Bytes>,
+    client: &mut ClientState,
     command: RedisCommand,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let timer = Timer::start();
     let cmd_name = command.name();
 
-    let result = handle_redis_command_inner(stream, state, client_name, command).await;
+    let result = handle_redis_command_inner(stream, state, client, command).await;
 
     // Record command metrics
+    state.commands_processed.fetch_add(1, Ordering::Relaxed);
     state.metrics.record_command(&cmd_name, timer.start);
 
     if result.is_err() {
@@ -426,7 +439,7 @@ async fn check_hash_route(state: &AppState, namespace: &str, key: &str) -> Resul
 async fn handle_redis_command_inner(
     stream: &mut TcpStream,
     state: &Arc<AppState>,
-    client_name: &mut Option<Bytes>,
+    client: &mut ClientState,
     command: RedisCommand,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
@@ -461,8 +474,8 @@ async fn handle_redis_command_inner(
         RedisCommand::Ping { message } => {
             handle_ping(stream, message).await?;
         }
-        RedisCommand::Info { section } => {
-            handle_info(stream, state, section).await?;
+        RedisCommand::Info { sections } => {
+            handle_info(stream, state, &sections).await?;
         }
         RedisCommand::CommandCount => {
             stream
@@ -564,21 +577,47 @@ async fn handle_redis_command_inner(
         } => {
             handle_blobasaur_vacuum(stream, state, target, mode, budget_mb, dry_run).await?;
         }
-        RedisCommand::Hello { protover } => {
-            handle_hello(stream, protover).await?;
+        RedisCommand::Hello { protover, setname } => {
+            handle_hello(stream, state, client, protover, setname).await?;
+        }
+        RedisCommand::ClientId => {
+            stream
+                .write_all(&serialize_frame(&BytesFrame::Integer(client.id)))
+                .await?;
+        }
+        RedisCommand::ClientInfo => {
+            let info = format!(
+                "id={} addr={} laddr={} name={} db=0 resp=2 lib-name={} lib-ver={}\n",
+                client.id,
+                stream.peer_addr()?,
+                stream.local_addr()?,
+                client.name,
+                client.lib_name,
+                client.lib_ver
+            );
+            stream
+                .write_all(&serialize_frame(&BytesFrame::BulkString(info.into())))
+                .await?;
         }
         RedisCommand::ClientGetName => {
-            let reply = client_name
-                .clone()
-                .map_or(BytesFrame::Null, BytesFrame::BulkString);
+            let reply = if client.name.is_empty() {
+                BytesFrame::Null
+            } else {
+                BytesFrame::BulkString(client.name.clone().into())
+            };
             stream.write_all(&serialize_frame(&reply)).await?;
         }
         RedisCommand::ClientSetName(name) => {
-            *client_name = (!name.is_empty()).then_some(name);
+            client.name = name;
             stream.write_all(b"+OK\r\n").await?;
         }
-        RedisCommand::Client { subcommand } => {
-            handle_client(stream, &subcommand).await?;
+        RedisCommand::ClientSetLibName(name) => {
+            client.lib_name = name;
+            stream.write_all(b"+OK\r\n").await?;
+        }
+        RedisCommand::ClientSetLibVer(version) => {
+            client.lib_ver = version;
+            stream.write_all(b"+OK\r\n").await?;
         }
         RedisCommand::Quit => {
             // handle_connection closes the connection after this reply.
@@ -1085,10 +1124,10 @@ async fn handle_exists(
 
 async fn handle_ping(
     stream: &mut TcpStream,
-    message: Option<String>,
+    message: Option<Bytes>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let response = match message {
-        Some(msg) => BytesFrame::BulkString(msg.into_bytes().into()),
+        Some(msg) => BytesFrame::BulkString(msg),
         None => BytesFrame::SimpleString("PONG".into()),
     };
     stream.write_all(&serialize_frame(&response)).await?;
@@ -1099,75 +1138,77 @@ fn format_keyspace_info(total_keys: u64) -> String {
     format!("# Keyspace\r\ndb0:keys={total_keys},expires=0,avg_ttl=0\r\n")
 }
 
+fn server_mode(state: &AppState) -> &'static str {
+    if state.cluster_manager.is_some() {
+        "cluster"
+    } else {
+        "standalone"
+    }
+}
+
 async fn handle_info(
     stream: &mut TcpStream,
     state: &Arc<AppState>,
-    section: Option<String>,
+    sections: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let normalized_section = section.as_deref().map(str::to_ascii_lowercase);
-    let keyspace = format_keyspace_info(state.total_key_count());
-    let info = match normalized_section.as_deref() {
-        Some("server") | None => {
-            format!(
-                "# Server\r\n\
-                 redis_version:blobasaur-{}\r\n\
-                 redis_mode:standalone\r\n\
-                 process_id:{}\r\n\
-                 tcp_port:6379\r\n\
-                 uptime_in_seconds:unknown\r\n\
-                 \r\n\
-                 {keyspace}\
-                 \r\n\
-                 # Blobasaur\r\n\
-                 shards:{}\r\n\
-                 data_dir:{}\r\n\
-                 async_write:{}\r\n\
-                 batch_size:{}\r\n\
-                 batch_timeout_ms:{}\r\n\
-                 write_queue_capacity:{}\r\n",
-                env!("CARGO_PKG_VERSION"),
-                std::process::id(),
-                state.cfg.num_shards,
-                state.cfg.data_dir,
-                state.cfg.async_write.unwrap_or(false),
-                state.cfg.batch_size.unwrap_or(1),
-                state.cfg.batch_timeout_ms.unwrap_or(0),
-                state.cfg.write_queue_capacity()
-            )
-        }
-        Some("keyspace") => keyspace,
-        Some("stats") => "# Stats\r\n\
-             total_connections_received:unknown\r\n\
-             total_commands_processed:unknown\r\n\
-             instantaneous_ops_per_sec:unknown\r\n\
-             total_net_input_bytes:unknown\r\n\
-             total_net_output_bytes:unknown\r\n\
-             instantaneous_input_kbps:unknown\r\n\
-             instantaneous_output_kbps:unknown\r\n\
-             rejected_connections:0\r\n\
-             sync_full:0\r\n\
-             sync_partial_ok:0\r\n\
-             sync_partial_err:0\r\n\
-             expired_keys:0\r\n\
-             evicted_keys:0\r\n\
-             keyspace_hits:unknown\r\n\
-             keyspace_misses:unknown\r\n\
-             pubsub_channels:0\r\n\
-             pubsub_patterns:0\r\n\
-             latest_fork_usec:0\r\n\
-             migrate_cached_sockets:0\r\n\
-             slave_expires_tracked_keys:0\r\n\
-             active_defrag_hits:0\r\n\
-             active_defrag_misses:0\r\n\
-             active_defrag_key_hits:0\r\n\
-             active_defrag_key_misses:0\r\n"
-            .to_string(),
-        Some(_) => format!(
-            "# {}\r\n(section not implemented)\r\n",
-            section.as_deref().unwrap_or("")
-        ),
-    };
-
+    let requested = |name: &str| sections.iter().any(|s| s.eq_ignore_ascii_case(name));
+    let all =
+        sections.is_empty() || requested("all") || requested("default") || requested("everything");
+    let mut parts = Vec::new();
+    if all || requested("server") {
+        parts.push(format!(
+            "# Server\r\n\
+             redis_version:{}\r\n\
+             redis_mode:{}\r\n\
+             process_id:{}\r\n\
+             tcp_port:{}\r\n\
+             uptime_in_seconds:{}\r\n",
+            env!("CARGO_PKG_VERSION"),
+            server_mode(state),
+            std::process::id(),
+            stream.local_addr()?.port(),
+            state.started_at.elapsed().as_secs(),
+        ));
+    }
+    if all || requested("stats") {
+        parts.push(format!(
+            "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n",
+            state.connections_received.load(Ordering::Relaxed),
+            state.commands_processed.load(Ordering::Relaxed),
+        ));
+    }
+    if all || requested("replication") {
+        parts.push("# Replication\r\nrole:master\r\nconnected_slaves:0\r\n".to_owned());
+    }
+    if all || requested("cluster") {
+        parts.push(format!(
+            "# Cluster\r\ncluster_enabled:{}\r\n",
+            u8::from(state.cluster_manager.is_some())
+        ));
+    }
+    if all || requested("keyspace") {
+        parts.push(format_keyspace_info(state.total_key_count()));
+    }
+    if all || requested("blobasaur") {
+        parts.push(format!(
+            "# Blobasaur\r\n\
+             blobasaur_version:{}\r\n\
+             shards:{}\r\n\
+             data_dir:{}\r\n\
+             async_write:{}\r\n\
+             batch_size:{}\r\n\
+             batch_timeout_ms:{}\r\n\
+             write_queue_capacity:{}\r\n",
+            env!("CARGO_PKG_VERSION"),
+            state.cfg.num_shards,
+            state.cfg.data_dir,
+            state.cfg.async_write.unwrap_or(false),
+            state.cfg.batch_size.unwrap_or(1),
+            state.cfg.batch_timeout_ms.unwrap_or(0),
+            state.cfg.write_queue_capacity()
+        ));
+    }
+    let info = parts.join("\r\n");
     let response = BytesFrame::BulkString(info.into_bytes().into());
     stream.write_all(&serialize_frame(&response)).await?;
     Ok(())
@@ -1175,7 +1216,10 @@ async fn handle_info(
 
 async fn handle_hello(
     stream: &mut TcpStream,
+    state: &AppState,
+    client: &mut ClientState,
     protover: Option<u64>,
+    setname: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Only RESP2 is supported. If the client requests a different protocol
     // version, return NOPROTO so it can fall back to RESP2.
@@ -1193,6 +1237,10 @@ async fn handle_hello(
         return Ok(());
     }
 
+    if let Some(name) = setname {
+        client.name = name;
+    }
+
     // Return server info as a RESP2 flat array of key-value pairs
     let response = BytesFrame::Array(vec![
         BytesFrame::BulkString("server".into()),
@@ -1201,22 +1249,15 @@ async fn handle_hello(
         BytesFrame::BulkString(env!("CARGO_PKG_VERSION").into()),
         BytesFrame::BulkString("proto".into()),
         BytesFrame::Integer(2),
+        BytesFrame::BulkString("id".into()),
+        BytesFrame::Integer(client.id),
         BytesFrame::BulkString("mode".into()),
-        BytesFrame::BulkString("standalone".into()),
+        BytesFrame::BulkString(server_mode(state).into()),
         BytesFrame::BulkString("role".into()),
         BytesFrame::BulkString("master".into()),
+        BytesFrame::BulkString("modules".into()),
+        BytesFrame::Array(vec![]),
     ]);
-    stream.write_all(&serialize_frame(&response)).await?;
-    Ok(())
-}
-
-async fn handle_client(
-    stream: &mut TcpStream,
-    _subcommand: &str,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // Handle CLIENT subcommands (SETNAME, GETNAME, etc.)
-    // Redis clients send CLIENT commands on connect for connection management
-    let response = BytesFrame::SimpleString("OK".into());
     stream.write_all(&serialize_frame(&response)).await?;
     Ok(())
 }
@@ -4941,9 +4982,9 @@ mod tests {
 
         // Bare INFO and INFO keyspace (case-insensitive) reflect the same cached total.
         for section in [None, Some("keyspace"), Some("KEYSPACE")] {
-            let section_owned = section.map(str::to_string);
+            let sections: Vec<_> = section.into_iter().map(str::to_string).collect();
             let info = respond_with(&ctx, |state, mut stream| {
-                Box::pin(async move { handle_info(&mut stream, &state, section_owned).await })
+                Box::pin(async move { handle_info(&mut stream, &state, &sections).await })
             })
             .await;
             match info {
@@ -5192,7 +5233,7 @@ mod tests {
         let frame = respond_with(&ctx, |_, stream| {
             Box::pin(async move {
                 let mut stream = stream;
-                handle_ping(&mut stream, Some("hey".to_string())).await
+                handle_ping(&mut stream, Some("hey".into())).await
             })
         });
         assert_bulk_string(frame.await, b"hey");
@@ -5200,13 +5241,13 @@ mod tests {
         let frame = respond_with(&ctx, |state, stream| {
             Box::pin(async move {
                 let mut stream = stream;
-                handle_info(&mut stream, &state, None).await
+                handle_info(&mut stream, &state, &[]).await
             })
         });
         match frame.await {
             BytesFrame::BulkString(bytes) => {
                 let text = std::str::from_utf8(&bytes).unwrap();
-                let expected = format!("redis_version:blobasaur-{}\r\n", env!("CARGO_PKG_VERSION"));
+                let expected = format!("redis_version:{}\r\n", env!("CARGO_PKG_VERSION"));
                 assert!(
                     text.contains(&expected),
                     "expected INFO to contain {expected:?}, got:\n{text}"
@@ -5217,8 +5258,13 @@ mod tests {
 
         let frame = respond_with(&ctx, |state, mut stream| {
             Box::pin(async move {
-                handle_redis_command_inner(&mut stream, &state, &mut None, RedisCommand::Command)
-                    .await
+                handle_redis_command_inner(
+                    &mut stream,
+                    &state,
+                    &mut ClientState::default(),
+                    RedisCommand::Command,
+                )
+                .await
             })
         });
         assert_array_len(frame.await, command::count());
@@ -5234,9 +5280,13 @@ mod tests {
         let frame = respond_with(&ctx, |state, stream| {
             Box::pin(async move {
                 let mut stream = stream;
-                let _ =
-                    handle_redis_command_inner(&mut stream, &state, &mut None, RedisCommand::Quit)
-                        .await;
+                let _ = handle_redis_command_inner(
+                    &mut stream,
+                    &state,
+                    &mut ClientState::default(),
+                    RedisCommand::Quit,
+                )
+                .await;
                 Ok(())
             })
         });
@@ -5255,7 +5305,7 @@ mod tests {
                 handle_redis_command_inner(
                     &mut stream,
                     &state,
-                    &mut None,
+                    &mut ClientState::default(),
                     RedisCommand::BlobasaurVacuum {
                         target: VacuumShardTarget::All,
                         mode: VacuumCommandMode::Incremental,
@@ -5304,7 +5354,7 @@ mod tests {
                 handle_redis_command_inner(
                     &mut stream,
                     &state,
-                    &mut None,
+                    &mut ClientState::default(),
                     RedisCommand::BlobasaurVacuum {
                         target: VacuumShardTarget::Shard(99),
                         mode: VacuumCommandMode::Incremental,
@@ -5742,7 +5792,8 @@ mod tests {
         respond_with(ctx, |state, stream| {
             Box::pin(async move {
                 let mut stream = stream;
-                handle_redis_command(&mut stream, &state, &mut None, command).await
+                handle_redis_command(&mut stream, &state, &mut ClientState::default(), command)
+                    .await
             })
         })
         .await

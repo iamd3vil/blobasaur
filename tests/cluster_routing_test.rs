@@ -527,6 +527,24 @@ async fn command_reports_routing_keys_for_cluster_clients() {
         vec![],
     )
     .await;
+    let mut client = node.connect().await;
+    client.send(&request(&[b"CLIENT", b"ID"])).await;
+    let id = client.value().await.parse::<i64>().unwrap();
+    client
+        .send(&request(&[b"HELLO", b"2", b"SETNAME", b"worker"]))
+        .await;
+    let hello = client.value().await;
+    assert!(
+        hello.contains(&format!(",id,{id},mode,cluster,")),
+        "{hello}"
+    );
+    client.send(&request(&[b"CLIENT", b"GETNAME"])).await;
+    assert_eq!(client.value().await, "worker");
+    assert_eq!(
+        node.call_bulk(&[b"INFO", b"cluster"]).await.unwrap(),
+        b"# Cluster\r\ncluster_enabled:1\r\n"
+    );
+
     let all = node.call_value(&[b"COMMAND"]).await;
     assert_eq!(node.call_value(&[b"COMMAND", b"INFO"]).await, all);
     let count = node.call_value(&[b"COMMAND", b"COUNT"]).await;
