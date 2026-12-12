@@ -34,8 +34,9 @@ seeds = ["192.168.1.101:7000", "192.168.1.102:7000"]
 # Must be different from Redis port and open in firewall
 port = 7000
 
-# Address advertised to clients for redirection (optional)
-# If not set, clients will use the connection address
+# Redis IP or hostname and port advertised to clients (optional).
+# Hostnames such as node1.example.com:6379 resolve once at startup.
+# Peers must be able to reach the same IP on the UDP gossip port.
 advertise_addr = "192.168.1.100:6379"
 
 # Hash slots assigned to this node

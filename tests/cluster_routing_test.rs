@@ -36,6 +36,7 @@ fn free_udp_port() -> u16 {
 
 async fn start_cluster_node(
     node_id: &str,
+    advertise_host: &str,
     slot_range: SlotRange,
     gossip_port: u16,
     seeds: Vec<String>,
@@ -61,7 +62,7 @@ async fn start_cluster_node(
             slots: None,
             slot_ranges: Some(vec![slot_range]),
             gossip_interval_ms: Some(100),
-            advertise_addr: Some(addr.to_string()),
+            advertise_addr: Some(format!("{advertise_host}:{}", addr.port())),
         }),
         metrics: None,
         sqlite: None,
@@ -180,6 +181,7 @@ async fn unserved_slots_return_clusterdown_for_all_key_and_hash_commands() {
     let expected_err = format!("-{CLUSTERDOWN_HASH_SLOT_NOT_SERVED}");
     let node = start_cluster_node(
         "node-a",
+        "127.0.0.1",
         SlotRange {
             start: 0,
             end: 8191,
@@ -273,6 +275,7 @@ async fn multi_key_and_multi_field_commands_abort_before_touching_local_data() {
     let expected_err = format!("-{CLUSTERDOWN_HASH_SLOT_NOT_SERVED}");
     let node = start_cluster_node(
         "node-a",
+        "127.0.0.1",
         SlotRange {
             start: 0,
             end: 8191,
@@ -371,6 +374,7 @@ async fn known_peer_slot_still_returns_moved() {
 
     let node_a = start_cluster_node(
         "node-a",
+        "127.0.0.1",
         SlotRange {
             start: 0,
             end: 8191,
@@ -381,6 +385,7 @@ async fn known_peer_slot_still_returns_moved() {
     .await;
     let node_b = start_cluster_node(
         "node-b",
+        "127.0.0.1",
         SlotRange {
             start: 8192,
             end: 16383,
@@ -443,4 +448,63 @@ async fn known_peer_slot_still_returns_moved() {
             .as_deref(),
         Some(expected_moved.as_str())
     );
+}
+
+#[tokio::test]
+async fn hostname_and_ip_nodes_agree_on_routes_after_gossip_and_slot_updates() {
+    let mut nodes = Vec::new();
+    let mut seeds = Vec::new();
+    for (id, host, start, end) in [
+        ("node-a", "localhost", 0, 5460),
+        ("node-b", "127.0.0.1", 5461, 10922),
+        ("node-c", "localhost", 10923, 16383),
+    ] {
+        let node = start_cluster_node(
+            id,
+            host,
+            SlotRange { start, end },
+            free_udp_port(),
+            seeds.clone(),
+        )
+        .await;
+        if seeds.is_empty() {
+            seeds.push(format!("127.0.0.1:{}", node.gossip_port));
+        }
+        nodes.push(node);
+    }
+
+    let assert_routes = async |last_slot: u16| {
+        let expected = format!(
+            "[[0,5460,[127.0.0.1,{},node-a]],[5461,10922,[127.0.0.1,{},node-b]],[10923,{last_slot},[127.0.0.1,{},node-c]]]",
+            nodes[0].addr.port(),
+            nodes[1].addr.port(),
+            nodes[2].addr.port()
+        );
+        for node in &nodes {
+            let mut slots = String::new();
+            for _ in 0..50 {
+                slots = node.call_value(&[b"CLUSTER", b"SLOTS"]).await;
+                if slots == expected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(slots, expected, "slot map at {}", node.addr);
+        }
+        assert_eq!(
+            nodes[1].call_line(&[b"GET", b"foo"]).await,
+            Some(format!("-MOVED 12182 {}", nodes[2].addr))
+        );
+    };
+
+    assert_routes(16383).await;
+    // Republishing node_info must keep the resolved address.
+    assert_eq!(
+        nodes[2]
+            .call_line(&[b"CLUSTER", b"DELSLOTS", b"16383"])
+            .await
+            .as_deref(),
+        Some("+OK")
+    );
+    assert_routes(16382).await;
 }

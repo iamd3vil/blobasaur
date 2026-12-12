@@ -80,13 +80,14 @@ struct NodeGossipData {
 }
 
 /// Manages cluster state and gossip protocol
+#[derive(Clone)]
 pub struct ClusterManager {
     node_id: String,
     nodes: Arc<RwLock<HashMap<String, ClusterNode>>>,
     local_slots: Arc<RwLock<HashSet<u16>>>,
-    config: ClusterConfig,
+    gossip_interval: Duration,
     chitchat_handle: Arc<Option<ChitchatHandle>>,
-    local_addr: SocketAddr,
+    advertised_redis_addr: SocketAddr,
     namespace_strategy: NamespaceDistributionStrategy,
 }
 
@@ -121,13 +122,14 @@ impl ClusterManager {
         // Set up chitchat for gossip protocol
         let gossip_addr = SocketAddr::new(gossip_bind_addr.ip(), config.port);
 
-        let advertise_gossip_addr =
-            gossip_advertise_addr(config.advertise_addr.as_deref(), gossip_addr);
+        let (advertised_redis_addr, advertised_gossip_addr) =
+            advertised_endpoints(config.advertise_addr.as_deref(), redis_addr, gossip_addr).await?;
+        let gossip_interval = Duration::from_millis(config.gossip_interval_ms.unwrap_or(1000));
 
         let chitchat_id = ChitchatId {
             node_id: config.node_id.clone(),
             generation_id: 0,
-            gossip_advertise_addr: advertise_gossip_addr,
+            gossip_advertise_addr: advertised_gossip_addr,
         };
 
         let failure_detector_config = FailureDetectorConfig {
@@ -141,7 +143,7 @@ impl ClusterManager {
         let chitchat_config = ChitchatConfig {
             chitchat_id: chitchat_id.clone(),
             cluster_id: "blobasaur-cluster".to_string(),
-            gossip_interval: Duration::from_millis(config.gossip_interval_ms.unwrap_or(1000)),
+            gossip_interval,
             listen_addr: gossip_addr,
             seed_nodes: config.seeds.clone(),
             failure_detector_config,
@@ -152,13 +154,7 @@ impl ClusterManager {
 
         // Create initial gossip data for this node
         let initial_gossip_data = NodeGossipData {
-            addr: if let Some(ref advertise_addr) = config.advertise_addr {
-                advertise_addr.clone()
-            } else if redis_addr.ip().is_unspecified() {
-                format!("127.0.0.1:{}", redis_addr.port())
-            } else {
-                format!("{}:{}", redis_addr.ip(), redis_addr.port())
-            },
+            addr: advertised_redis_addr.to_string(),
             slots: {
                 let mut slots = Vec::new();
                 // Add slots from slots array if present
@@ -190,7 +186,9 @@ impl ClusterManager {
             config.port
         );
         info!("Seed nodes: {:?}", config.seeds);
-        info!("Advertise address: {:?}", config.advertise_addr);
+        info!(
+            "Advertising Redis at {advertised_redis_addr} and gossip at {advertised_gossip_addr}"
+        );
 
         let chitchat_handle = spawn_chitchat(
             chitchat_config,
@@ -207,9 +205,9 @@ impl ClusterManager {
             node_id: config.node_id.clone(),
             nodes,
             local_slots,
-            config: config.clone(),
+            gossip_interval,
             chitchat_handle: Arc::new(Some(chitchat_handle)),
-            local_addr: redis_addr,
+            advertised_redis_addr,
             namespace_strategy: NamespaceDistributionStrategy::default(),
         };
 
@@ -239,9 +237,7 @@ impl ClusterManager {
 
     /// Background task to process gossip updates
     async fn gossip_task(&self) {
-        let mut interval = interval(Duration::from_millis(
-            self.config.gossip_interval_ms.unwrap_or(1000),
-        ));
+        let mut interval = interval(self.gossip_interval);
 
         info!("Gossip task started for node: {}", self.node_id);
 
@@ -466,11 +462,9 @@ impl ClusterManager {
 
         // Add local node
         let local_slots_ranges = Self::slots_to_ranges(&local_slots);
-        let (local_ip, local_port) = local_endpoint(&self.config, self.local_addr);
-
         let local_info = format!(
-            "{} {}:{} myself,master - 0 0 0 connected {}",
-            self.node_id, local_ip, local_port, local_slots_ranges
+            "{} {} myself,master - 0 0 0 connected {}",
+            self.node_id, self.advertised_redis_addr, local_slots_ranges
         );
         result.push(local_info);
 
@@ -478,11 +472,8 @@ impl ClusterManager {
         for node in nodes.values() {
             let slots_ranges = Self::slots_to_ranges(&node.slots);
             let node_info = format!(
-                "{} {}:{} master - 0 0 0 connected {}",
-                node.id,
-                node.addr.ip(),
-                node.addr.port(),
-                slots_ranges
+                "{} {} master - 0 0 0 connected {}",
+                node.id, node.addr, slots_ranges
             );
             result.push(node_info);
         }
@@ -493,7 +484,7 @@ impl ClusterManager {
     /// Every slot owner known to this node (itself and its gossip peers), as
     /// contiguous ranges sorted by start slot, for CLUSTER SLOTS.
     pub async fn get_cluster_slots(&self) -> Vec<SlotRange> {
-        let (local_ip, local_port) = local_endpoint(&self.config, self.local_addr);
+        let local_ip = self.advertised_redis_addr.ip().to_string();
         // Lock `nodes` before `local_slots`, the same order as
         // `get_cluster_nodes` and `get_cluster_info`, so the two can't deadlock.
         let nodes = self.nodes.read().await;
@@ -506,7 +497,7 @@ impl ClusterManager {
                 end,
                 node_id: self.node_id.clone(),
                 ip: local_ip.clone(),
-                port: local_port,
+                port: self.advertised_redis_addr.port(),
             })
             .collect();
         for node in nodes.values() {
@@ -619,13 +610,7 @@ impl ClusterManager {
         if let Some(handle) = self.chitchat_handle.as_ref() {
             let updated_slots: Vec<u16> = local_slots.iter().copied().collect();
             let gossip_data = NodeGossipData {
-                addr: if let Some(ref advertise_addr) = self.config.advertise_addr {
-                    advertise_addr.clone()
-                } else if self.local_addr.ip().is_unspecified() {
-                    format!("127.0.0.1:{}", self.local_addr.port())
-                } else {
-                    format!("{}:{}", self.local_addr.ip(), self.local_addr.port())
-                },
+                addr: self.advertised_redis_addr.to_string(),
                 slots: updated_slots,
                 state: "master".to_string(),
             };
@@ -665,26 +650,48 @@ impl ClusterManager {
     }
 }
 
-/// The Redis address this node advertises to clients: `advertise_addr` when
-/// set (with the local port if it has none), otherwise the bound address, with
-/// an unspecified IP reported as 127.0.0.1.
-fn local_endpoint(config: &ClusterConfig, local_addr: SocketAddr) -> (String, u16) {
-    if let Some(ref advertise_addr) = config.advertise_addr {
-        // `ip:port` first, so `[::1]:6379` isn't split on its first colon.
-        if let Ok(addr) = advertise_addr.parse::<SocketAddr>() {
-            (addr.ip().to_string(), addr.port())
-        } else if let Ok(ip) = advertise_addr.parse::<IpAddr>() {
-            (ip.to_string(), local_addr.port())
-        } else if let Some((host, port)) = advertise_addr.rsplit_once(':') {
-            (host.to_string(), port.parse().unwrap_or(local_addr.port()))
-        } else {
-            (advertise_addr.clone(), local_addr.port())
+/// Resolve once at startup: the gossip address is part of the Chitchat ID.
+/// Clients and peers need the same IP, but use different ports.
+async fn advertised_endpoints(
+    advertise_addr: Option<&str>,
+    mut redis_addr: SocketAddr,
+    gossip_addr: SocketAddr,
+) -> Result<(SocketAddr, SocketAddr), String> {
+    let Some(value) = advertise_addr else {
+        if redis_addr.ip().is_unspecified() {
+            redis_addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
         }
-    } else if local_addr.ip().is_unspecified() {
-        ("127.0.0.1".to_string(), local_addr.port())
+        return Ok((redis_addr, gossip_addr));
+    };
+
+    let redis = if let Ok(addr) = value.parse::<SocketAddr>() {
+        addr
+    } else if let Ok(ip) = value.parse::<IpAddr>() {
+        SocketAddr::new(ip, redis_addr.port())
     } else {
-        (local_addr.ip().to_string(), local_addr.port())
-    }
+        let (host, port) = match value.rsplit_once(':') {
+            Some((host, port)) => (
+                host,
+                port.parse::<u16>()
+                    .map_err(|_| format!("Invalid port in cluster.advertise_addr '{value}'"))?,
+            ),
+            None => (value, redis_addr.port()),
+        };
+        // Dual-stack names can return IPv6 first even when gossip binds IPv4.
+        tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| format!("Failed to resolve cluster.advertise_addr '{value}': {e}"))?
+            .find(|addr| addr.is_ipv4() == gossip_addr.is_ipv4())
+            .ok_or_else(|| {
+                let family = if gossip_addr.is_ipv4() {
+                    "IPv4"
+                } else {
+                    "IPv6"
+                };
+                format!("No {family} address found for cluster.advertise_addr '{value}'")
+            })?
+    };
+    Ok((redis, SocketAddr::new(redis.ip(), gossip_addr.port())))
 }
 
 /// Group slots into sorted, inclusive `(start, end)` runs of consecutive slots.
@@ -702,78 +709,47 @@ fn contiguous_runs(slots: &HashSet<u16>) -> Vec<(u16, u16)> {
     runs
 }
 
-/// The address peers should gossip to. `advertise_addr` is the Redis address
-/// clients connect to, so only its IP applies here; gossip uses the cluster
-/// port. Falls back to `gossip_addr` if `advertise_addr` is unset or not an
-/// `ip:port`.
-fn gossip_advertise_addr(advertise_addr: Option<&str>, gossip_addr: SocketAddr) -> SocketAddr {
-    advertise_addr
-        .and_then(|addr| addr.parse::<SocketAddr>().ok())
-        .map_or(gossip_addr, |addr| {
-            SocketAddr::new(addr.ip(), gossip_addr.port())
-        })
-}
-
-// Implement Clone for ClusterManager to allow sharing between tasks
-impl Clone for ClusterManager {
-    fn clone(&self) -> Self {
-        Self {
-            node_id: self.node_id.clone(),
-            nodes: Arc::clone(&self.nodes),
-            local_slots: Arc::clone(&self.local_slots),
-            config: self.config.clone(),
-            chitchat_handle: Arc::clone(&self.chitchat_handle),
-            local_addr: self.local_addr,
-            namespace_strategy: self.namespace_strategy,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::ClusterConfig;
     use std::net::SocketAddr;
 
-    #[test]
-    fn gossip_is_advertised_on_the_cluster_port_not_the_redis_port() {
-        let gossip: SocketAddr = "0.0.0.0:7001".parse().unwrap();
-        // advertise_addr is the Redis address; only its IP carries over.
-        assert_eq!(
-            gossip_advertise_addr(Some("10.0.0.5:6381"), gossip),
-            "10.0.0.5:7001".parse::<SocketAddr>().unwrap()
-        );
-        assert_eq!(gossip_advertise_addr(None, gossip), gossip);
-        assert_eq!(gossip_advertise_addr(Some("not-an-addr"), gossip), gossip);
-    }
-
-    #[test]
-    fn local_endpoint_parses_every_advertise_addr_form() {
-        let config = |advertise: Option<&str>| ClusterConfig {
-            enabled: true,
-            node_id: "node-a".to_string(),
-            seeds: vec![],
-            port: 7001,
-            slots: None,
-            slot_ranges: None,
-            gossip_interval_ms: None,
-            advertise_addr: advertise.map(str::to_string),
-        };
+    #[tokio::test]
+    async fn advertised_endpoints_share_an_ip_but_use_separate_ports() {
         let bound: SocketAddr = "0.0.0.0:6379".parse().unwrap();
-        let endpoint = |advertise| local_endpoint(&config(advertise), bound);
-        let pair = |ip: &str, port| (ip.to_string(), port);
+        let gossip: SocketAddr = "0.0.0.0:7001".parse().unwrap();
+        for (value, redis, udp) in [
+            ("10.0.0.5:6381", "10.0.0.5:6381", "10.0.0.5:7001"),
+            ("10.0.0.5", "10.0.0.5:6379", "10.0.0.5:7001"),
+            ("[::1]:6381", "[::1]:6381", "[::1]:7001"),
+            ("::1", "[::1]:6379", "[::1]:7001"),
+            ("localhost:6381", "127.0.0.1:6381", "127.0.0.1:7001"),
+            ("localhost", "127.0.0.1:6379", "127.0.0.1:7001"),
+        ] {
+            assert_eq!(
+                advertised_endpoints(Some(value), bound, gossip)
+                    .await
+                    .unwrap(),
+                (redis.parse().unwrap(), udp.parse().unwrap()),
+                "{value}"
+            );
+        }
+        assert!(
+            advertised_endpoints(Some("localhost:bad"), bound, gossip)
+                .await
+                .is_err()
+        );
 
-        assert_eq!(endpoint(Some("10.0.0.5:6381")), pair("10.0.0.5", 6381));
-        assert_eq!(endpoint(Some("[::1]:6381")), pair("::1", 6381));
-        assert_eq!(endpoint(Some("::1")), pair("::1", 6379));
-        assert_eq!(endpoint(Some("10.0.0.5")), pair("10.0.0.5", 6379));
-        assert_eq!(endpoint(Some("redis-a:6381")), pair("redis-a", 6381));
-        assert_eq!(endpoint(Some("redis-a")), pair("redis-a", 6379));
         // Unset: the bound address, with an unspecified IP shown as loopback.
-        assert_eq!(endpoint(None), pair("127.0.0.1", 6379));
         assert_eq!(
-            local_endpoint(&config(None), "10.0.0.7:6390".parse().unwrap()),
-            pair("10.0.0.7", 6390)
+            advertised_endpoints(None, bound, gossip).await.unwrap(),
+            ("127.0.0.1:6379".parse().unwrap(), gossip)
+        );
+        let bound = "10.0.0.7:6390".parse().unwrap();
+        assert_eq!(
+            advertised_endpoints(None, bound, gossip).await.unwrap(),
+            (bound, gossip)
         );
     }
 
@@ -984,24 +960,13 @@ mod tests {
     }
 
     fn make_test_manager(local_slots: impl IntoIterator<Item = u16>) -> ClusterManager {
-        let config = ClusterConfig {
-            enabled: true,
-            node_id: "node-a".to_string(),
-            seeds: vec![],
-            port: 7001,
-            slots: None,
-            slot_ranges: None,
-            gossip_interval_ms: Some(1000),
-            advertise_addr: Some("127.0.0.1:6401".to_string()),
-        };
-
         ClusterManager {
-            node_id: config.node_id.clone(),
+            node_id: "node-a".to_string(),
             nodes: Arc::new(RwLock::new(HashMap::new())),
             local_slots: Arc::new(RwLock::new(local_slots.into_iter().collect())),
-            config,
+            gossip_interval: Duration::from_secs(1),
             chitchat_handle: Arc::new(None),
-            local_addr: "127.0.0.1:6401".parse().unwrap(),
+            advertised_redis_addr: "127.0.0.1:6401".parse().unwrap(),
             namespace_strategy: NamespaceDistributionStrategy::default(),
         }
     }
