@@ -450,8 +450,7 @@ async fn known_peer_slot_still_returns_moved() {
     );
 }
 
-#[tokio::test]
-async fn hostname_and_ip_nodes_agree_on_routes_after_gossip_and_slot_updates() {
+async fn start_three_nodes() -> Vec<ClusterServer> {
     let mut nodes = Vec::new();
     let mut seeds = Vec::new();
     for (id, host, start, end) in [
@@ -473,31 +472,37 @@ async fn hostname_and_ip_nodes_agree_on_routes_after_gossip_and_slot_updates() {
         nodes.push(node);
     }
 
-    let assert_routes = async |last_slot: u16| {
-        let expected = format!(
-            "[[0,5460,[127.0.0.1,{},node-a]],[5461,10922,[127.0.0.1,{},node-b]],[10923,{last_slot},[127.0.0.1,{},node-c]]]",
-            nodes[0].addr.port(),
-            nodes[1].addr.port(),
-            nodes[2].addr.port()
-        );
-        for node in &nodes {
-            let mut slots = String::new();
-            for _ in 0..50 {
-                slots = node.call_value(&[b"CLUSTER", b"SLOTS"]).await;
-                if slots == expected {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            assert_eq!(slots, expected, "slot map at {}", node.addr);
-        }
-        assert_eq!(
-            nodes[1].call_line(&[b"GET", b"foo"]).await,
-            Some(format!("-MOVED 12182 {}", nodes[2].addr))
-        );
-    };
+    nodes
+}
 
-    assert_routes(16383).await;
+async fn assert_routes(nodes: &[ClusterServer], last_slot: u16) {
+    let expected = format!(
+        "[[0,5460,[127.0.0.1,{},node-a]],[5461,10922,[127.0.0.1,{},node-b]],[10923,{last_slot},[127.0.0.1,{},node-c]]]",
+        nodes[0].addr.port(),
+        nodes[1].addr.port(),
+        nodes[2].addr.port()
+    );
+    for node in nodes {
+        let mut slots = String::new();
+        for _ in 0..50 {
+            slots = node.call_value(&[b"CLUSTER", b"SLOTS"]).await;
+            if slots == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(slots, expected, "slot map at {}", node.addr);
+    }
+    assert_eq!(
+        nodes[1].call_line(&[b"GET", b"foo"]).await,
+        Some(format!("-MOVED 12182 {}", nodes[2].addr))
+    );
+}
+
+#[tokio::test]
+async fn hostname_and_ip_nodes_agree_on_routes_after_gossip_and_slot_updates() {
+    let nodes = start_three_nodes().await;
+    assert_routes(&nodes, 16383).await;
     // Republishing node_info must keep the resolved address.
     assert_eq!(
         nodes[2]
@@ -506,5 +511,125 @@ async fn hostname_and_ip_nodes_agree_on_routes_after_gossip_and_slot_updates() {
             .as_deref(),
         Some("+OK")
     );
-    assert_routes(16382).await;
+    assert_routes(&nodes, 16382).await;
+}
+
+#[tokio::test]
+async fn command_reports_routing_keys_for_cluster_clients() {
+    let node = start_cluster_node(
+        "node-a",
+        "127.0.0.1",
+        SlotRange {
+            start: 0,
+            end: 16383,
+        },
+        free_udp_port(),
+        vec![],
+    )
+    .await;
+    let all = node.call_value(&[b"COMMAND"]).await;
+    assert_eq!(node.call_value(&[b"COMMAND", b"INFO"]).await, all);
+    let count = node.call_value(&[b"COMMAND", b"COUNT"]).await;
+    assert_eq!(
+        node.call_line(&[b"COMMAND"]).await,
+        Some(format!("*{count}"))
+    );
+    let expected = [
+        "[get,2,[readonly],1,1,1]",
+        "[set,-3,[write],1,1,1]",
+        "[del,-2,[write],1,-1,1]",
+        "[hget,3,[readonly],2,2,1]",
+        "[hsetex,-6,[write,movablekeys],0,0,0]",
+    ];
+    for descriptor in expected {
+        assert!(all.contains(descriptor), "{descriptor} missing from {all}");
+    }
+    assert_eq!(
+        node.call_value(&[
+            b"command", b"InFo", b"GET", b"set", b"del", b"HGET", b"hsetex"
+        ])
+        .await,
+        format!("[{}]", expected.join(","))
+    );
+    for (args, expected) in [
+        (vec!["SET", "foo", "value", "EX", "60"], "[foo]"),
+        (vec!["DEL", "a", "b", "a"], "[a,b,a]"),
+        (vec!["HSET", "ns", "foo", "value"], "[foo]"),
+        (
+            vec!["HEXPIRE", "ns", "-5", "NX", "XX", "FIELDS", "1", "a"],
+            "[a]",
+        ),
+        (
+            vec!["HEXPIREAT", "ns", "-1", "fields", "1", "a", "GT"],
+            "[a]",
+        ),
+        (
+            vec![
+                "HSETEX", "ns", "FNX", "FXX", "EX", "FIELDS", "FIELDS", "1", "a", "v",
+            ],
+            "[a]",
+        ),
+        (
+            vec![
+                "HSETEX", "ns", "EX", "60", "FIELDS", "2", "FIELDS", "v", "b", "w",
+            ],
+            "[FIELDS,b]",
+        ),
+        (
+            vec!["HEXPIRE", "ns", "60", "NX", "FIELDS", "2", "a", "b"],
+            "[a,b]",
+        ),
+        (
+            vec!["HEXPIREAT", "ns", "2000000000", "FIELDS", "1", "a"],
+            "[a]",
+        ),
+    ] {
+        let mut request = vec![b"COMMAND".as_slice(), b"GETKEYS"];
+        request.extend(args.iter().map(|arg| arg.as_bytes()));
+        assert_eq!(node.call_value(&request).await, expected, "{args:?}");
+    }
+    let mut client = node.connect().await;
+    client
+        .send(&request(&[
+            b"COMMAND", b"GETKEYS", b"HSETEX", b"\xff", b"FIELDS", b"2", b"\xfe", b"\xff",
+            b"FIELDS", b"FIELDS", b"EX", b"-1",
+        ]))
+        .await;
+    assert_eq!(client.line().await.as_deref(), Some("*2"));
+    assert_eq!(client.bulk_opt().await.unwrap(), b"\xfe");
+    assert_eq!(client.bulk_opt().await.unwrap(), b"FIELDS");
+
+    for malformed in [
+        "HSETEX ns FIELDS 2 field v",
+        "HSETEX ns FIELDS 1 field v EX",
+        "HSETEX ns FIELDS 1 field v FIELDS 1 other v",
+        "HEXPIRE ns 60 FIELDS 0 a",
+        "HEXPIRE ns 60 FIELDS 2147483647 a",
+        "HEXPIREAT ns 60 FIELDS 2 a",
+    ] {
+        let mut parts = vec![b"COMMAND".as_slice(), b"GETKEYS"];
+        parts.extend(malformed.split_whitespace().map(str::as_bytes));
+        assert!(
+            node.call_line(&parts)
+                .await
+                .unwrap()
+                .starts_with("-ERR Invalid arguments"),
+            "{malformed}"
+        );
+    }
+    assert_eq!(node.call_bulk(&[b"GET", b"foo"]).await, None);
+}
+
+#[tokio::test]
+#[ignore = "requires uv and redis-py (cargo test --test cluster_routing_test redis_py -- --ignored)"]
+async fn redis_py_routes_commands_across_three_nodes() {
+    let nodes = start_three_nodes().await;
+    assert_routes(&nodes, 16383).await;
+    let status = tokio::process::Command::new("uv")
+        .args(["run", "--script", "tests/redis_cluster.py"])
+        .arg(nodes[0].addr.port().to_string())
+        .status()
+        .await
+        .expect("run redis-py with uv");
+    assert!(status.success());
 }

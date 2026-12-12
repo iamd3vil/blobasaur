@@ -438,20 +438,18 @@ impl ClusterManager {
         crc16::State::<crc16::XMODEM>::calculate(hash_key.as_bytes()) % REDIS_CLUSTER_SLOTS
     }
 
+    pub(crate) fn routes_by_field(&self) -> bool {
+        self.namespace_strategy != NamespaceDistributionStrategy::NamespaceBased
+    }
+
     /// Calculate slot for hash operations (HGET, HSET, etc.)
     pub fn calculate_slot_for_hash(&self, namespace: &str, key: &str) -> u16 {
-        match self.namespace_strategy {
-            NamespaceDistributionStrategy::NamespaceBased => {
-                // Use namespace as the hash key (legacy behavior)
-                Self::calculate_slot_with_strategy(namespace, self.namespace_strategy)
-            }
-            NamespaceDistributionStrategy::KeyBased
-            | NamespaceDistributionStrategy::HashTagAware => {
-                // Use individual key for distribution; calculate_slot_with_strategy
-                // extracts the hash tag for HashTagAware.
-                Self::calculate_slot_with_strategy(key, self.namespace_strategy)
-            }
-        }
+        let routing_key = if self.routes_by_field() {
+            key
+        } else {
+            namespace
+        };
+        Self::calculate_slot_with_strategy(routing_key, self.namespace_strategy)
     }
 
     /// Get cluster nodes information for CLUSTER NODES command
