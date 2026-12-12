@@ -6,8 +6,26 @@
 
 import sys
 
-from redis import RedisCluster
+from redis import Redis, RedisCluster
 from redis.exceptions import ResponseError
+
+# Use one socket so all connection metadata refers to the same client.
+with Redis(
+    host="127.0.0.1", port=int(sys.argv[1]), protocol=2, decode_responses=True,
+    single_connection_client=True, client_name="probe",
+) as client:
+    client_id = client.client_id()
+    assert isinstance(client_id, int) and client_id > 0, client_id
+    client.client_setinfo("LIB-NAME", "test")
+    metadata = client.client_info()
+    assert metadata["id"] == client_id and metadata["name"] == "probe"
+    assert metadata["lib-name"] == "test"
+    info = client.info()
+    assert info["redis_mode"] == "cluster" and info["cluster_enabled"] == 1
+    assert info["tcp_port"] == int(sys.argv[1])
+    assert isinstance(info["uptime_in_seconds"], int)
+    assert info["role"] == "master"
+    assert client.info("cluster") == {"cluster_enabled": 1}
 
 with RedisCluster(
     host="127.0.0.1", port=int(sys.argv[1]), protocol=2, decode_responses=True

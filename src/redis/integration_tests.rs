@@ -163,7 +163,7 @@ async fn test_ping_with_message_integration() {
     assert_eq!(
         parsed_command,
         RedisCommand::Ping {
-            message: Some("hello".to_string())
+            message: Some("hello".into())
         }
     );
 }
@@ -199,7 +199,7 @@ async fn test_info_command_integration() {
     // Parse the command to verify our parser works
     let (parsed_resp, _) = parse_resp_with_remaining(info_command).unwrap();
     let parsed_command = parse_command(parsed_resp).unwrap();
-    assert_eq!(parsed_command, RedisCommand::Info { section: None });
+    assert_eq!(parsed_command, RedisCommand::Info { sections: vec![] });
 }
 
 #[tokio::test]

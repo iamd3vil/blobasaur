@@ -30,6 +30,9 @@ jobs:
       run: cargo clippy --all-targets --locked -- -D warnings
     - name: Run tests
       run: cargo test --locked --verbose
+    - uses: astral-sh/setup-uv@v6
+    - name: Check redis-py against a three-node cluster
+      run: cargo test --locked --test cluster_routing_test redis_py -- --ignored
 
   tla:
     runs-on: ubuntu-latest

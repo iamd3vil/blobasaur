@@ -36,6 +36,10 @@ struct ShardNode(u64);
 
 pub struct AppState {
     pub cfg: Cfg,
+    // INFO is available even when the Prometheus exporter is disabled.
+    pub(crate) started_at: std::time::Instant,
+    pub(crate) connections_received: AtomicI64,
+    pub(crate) commands_processed: AtomicI64,
     pub shard_senders: Vec<ShardSender>,
     pub db_pools: Vec<SqlitePool>,
     pub write_db_pools: Vec<SqlitePool>,
@@ -337,6 +341,9 @@ impl AppState {
         }
 
         Ok(AppState {
+            started_at: std::time::Instant::now(),
+            connections_received: AtomicI64::new(0),
+            commands_processed: AtomicI64::new(0),
             cfg,
             shard_senders: shard_senders_vec,
             db_pools,
