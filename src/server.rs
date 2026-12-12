@@ -2,6 +2,7 @@ use crate::AppState;
 use crate::cluster::{ClusterManager, SlotRange};
 use crate::config::Cfg;
 use crate::metrics::Timer;
+use crate::redis::command;
 use crate::redis::protocol::ExpireOption;
 use crate::redis::{
     HExpireCondition, ParseError, RedisCommand, VacuumCommandMode, VacuumShardTarget,
@@ -401,6 +402,13 @@ async fn check_key_route(state: &AppState, key: &str) -> Result<(), BytesFrame> 
     }
 }
 
+fn routes_by_field(state: &AppState) -> bool {
+    state
+        .cluster_manager
+        .as_ref()
+        .is_some_and(ClusterManager::routes_by_field)
+}
+
 async fn check_hash_route(state: &AppState, namespace: &str, key: &str) -> Result<(), BytesFrame> {
     let Some(cluster_manager) = state.cluster_manager.as_ref() else {
         return Ok(());
@@ -457,13 +465,23 @@ async fn handle_redis_command_inner(
             handle_info(stream, state, section).await?;
         }
         RedisCommand::CommandCount => {
-            // Count top-level commands in parse_command_array, including BLOBASAUR.VACUUM.
             stream
-                .write_all(&serialize_frame(&BytesFrame::Integer(21)))
+                .write_all(&serialize_frame(&BytesFrame::Integer(
+                    command::count() as i64
+                )))
                 .await?;
         }
         RedisCommand::Command => {
-            handle_command(stream).await?;
+            let response = command::info(&[], routes_by_field(state));
+            stream.write_all(&serialize_frame(&response)).await?;
+        }
+        RedisCommand::CommandInfo(names) => {
+            let response = command::info(&names, routes_by_field(state));
+            stream.write_all(&serialize_frame(&response)).await?;
+        }
+        RedisCommand::CommandGetKeys(args) => {
+            let response = command::get_keys(args, routes_by_field(state));
+            stream.write_all(&serialize_frame(&response)).await?;
         }
         RedisCommand::HGet { namespace, key } => {
             handle_hget(stream, state, namespace, key).await?;
@@ -1151,14 +1169,6 @@ async fn handle_info(
     };
 
     let response = BytesFrame::BulkString(info.into_bytes().into());
-    stream.write_all(&serialize_frame(&response)).await?;
-    Ok(())
-}
-
-async fn handle_command(stream: &mut TcpStream) -> Result<(), Box<dyn std::error::Error>> {
-    // Return a minimal COMMAND response - just an empty array for now
-    // A full implementation would return detailed command information
-    let response = BytesFrame::Array(vec![]);
     stream.write_all(&serialize_frame(&response)).await?;
     Ok(())
 }
@@ -5205,13 +5215,13 @@ mod tests {
             other => panic!("Expected bulk string from INFO, got {:?}", other),
         }
 
-        let frame = respond_with(&ctx, |_, stream| {
+        let frame = respond_with(&ctx, |state, mut stream| {
             Box::pin(async move {
-                let mut stream = stream;
-                handle_command(&mut stream).await
+                handle_redis_command_inner(&mut stream, &state, &mut None, RedisCommand::Command)
+                    .await
             })
         });
-        assert_array_len(frame.await, 0);
+        assert_array_len(frame.await, command::count());
 
         let frame = respond_with(&ctx, |_, stream| {
             Box::pin(async move {

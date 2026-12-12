@@ -111,6 +111,8 @@ pub enum RedisCommand {
     },
     Command,
     CommandCount,
+    CommandInfo(Vec<Bytes>),
+    CommandGetKeys(Vec<BytesFrame>),
     // Cluster commands
     ClusterNodes,
     ClusterInfo,
@@ -166,7 +168,10 @@ impl RedisCommand {
             RedisCommand::HExpireAt { .. } => "HEXPIREAT".to_string(),
             RedisCommand::Ping { .. } => "PING".to_string(),
             RedisCommand::Info { .. } => "INFO".to_string(),
-            RedisCommand::Command | RedisCommand::CommandCount => "COMMAND".to_string(),
+            RedisCommand::Command
+            | RedisCommand::CommandCount
+            | RedisCommand::CommandInfo(_)
+            | RedisCommand::CommandGetKeys(_) => "COMMAND".to_string(),
             RedisCommand::ClusterNodes => "CLUSTER NODES".to_string(),
             RedisCommand::ClusterInfo => "CLUSTER INFO".to_string(),
             RedisCommand::ClusterSlots => "CLUSTER SLOTS".to_string(),
@@ -448,17 +453,24 @@ fn parse_command_array(elements: Vec<BytesFrame>) -> Result<RedisCommand, ParseE
             Ok(RedisCommand::Info { section })
         }
         "COMMAND" => {
-            if let Some(subcommand) = elements.get(1)
-                && extract_string(subcommand)?.eq_ignore_ascii_case("COUNT")
-            {
-                if elements.len() != 2 {
-                    return Err(ParseError::Invalid(
-                        "wrong number of arguments for 'command|count' command".into(),
-                    ));
-                }
-                Ok(RedisCommand::CommandCount)
-            } else {
-                Ok(RedisCommand::Command)
+            let Some(subcommand) = elements.get(1) else {
+                return Ok(RedisCommand::Command);
+            };
+            match extract_string(subcommand)?.to_ascii_lowercase().as_str() {
+                "count" if elements.len() == 2 => Ok(RedisCommand::CommandCount),
+                "info" => Ok(RedisCommand::CommandInfo(
+                    elements[2..]
+                        .iter()
+                        .map(extract_bytes)
+                        .collect::<Result<_, _>>()?,
+                )),
+                "getkeys" if elements.len() >= 3 => Ok(RedisCommand::CommandGetKeys(
+                    elements.into_iter().skip(2).collect(),
+                )),
+                name @ ("count" | "getkeys") => Err(ParseError::Invalid(format!(
+                    "wrong number of arguments for 'command|{name}' command"
+                ))),
+                _ => Err(ParseError::Invalid("unknown COMMAND subcommand".into())),
             }
         }
         "HGET" => {
@@ -910,7 +922,7 @@ fn redis_integer(value: &BytesFrame) -> Result<i64, ParseError> {
     text.parse().map_err(|_| invalid())
 }
 
-fn field_count(value: &BytesFrame, error: &str) -> Result<i64, ParseError> {
+pub(super) fn field_count(value: &BytesFrame, error: &str) -> Result<i64, ParseError> {
     redis_integer(value)
         .ok()
         .filter(|count| (1..=i64::from(i32::MAX)).contains(count))
@@ -1046,7 +1058,7 @@ fn parse_hexpire_args(
 }
 
 /// Extract bytes from RESP value
-fn extract_bytes(value: &BytesFrame) -> Result<Bytes, ParseError> {
+pub(super) fn extract_bytes(value: &BytesFrame) -> Result<Bytes, ParseError> {
     match value {
         BytesFrame::BulkString(data) => Ok(data.clone()),
         BytesFrame::SimpleString(data) => Ok(data.clone()),

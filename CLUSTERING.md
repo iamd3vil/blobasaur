@@ -208,25 +208,28 @@ valkey-cli -c -p 6382 GET mykey  # Will redirect if needed
 # Connect with cluster mode enabled (-c flag)
 valkey-cli -c -p 6381
 
-# Now you can use any Redis command and redirects happen automatically
+# The CLI follows MOVED redirects for supported commands
 SET user:1000 "John Doe"
 GET user:1000
 ```
 
-### Python (redis-py-cluster)
+### Python (redis-py)
+
+Tested with `redis==8.2.0`. Once gossip has converged, a single startup node can supply the complete slot map. Set `protocol=2` to use RESP2 directly.
+
 ```python
 from redis import RedisCluster
 
-startup_nodes = [
-    {"host": "127.0.0.1", "port": 6381},
-    {"host": "127.0.0.1", "port": 6382},
-    {"host": "127.0.0.1", "port": 6383}
-]
-
-rc = RedisCluster(startup_nodes=startup_nodes, decode_responses=True)
-rc.set("mykey", "myvalue")
-print(rc.get("mykey"))
+with RedisCluster(
+    host="127.0.0.1", port=6381, protocol=2, decode_responses=True
+) as rc:
+    rc.set("mykey", "myvalue")
+    print(rc.get("mykey"))
 ```
+
+For multiple startup nodes, pass `startup_nodes=[ClusterNode("127.0.0.1", port) for port in (6381, 6382, 6383)]` using `ClusterNode` from `redis.cluster`.
+
+Blobasaur returns six-field RESP2 descriptors for its supported commands through `COMMAND` and `COMMAND INFO`. In cluster mode, `HGET`, `HSET`, `HDEL`, and `HEXISTS` route by field. For `HSETEX`, `HEXPIRE`, and `HEXPIREAT`, redis-py uses `COMMAND GETKEYS` to find the fields. Keep all routing keys in a single request in the same slot. Clients that assume a hash always routes by namespace can send requests to the wrong node.
 
 ### Node.js (ioredis)
 ```javascript
@@ -290,7 +293,7 @@ HSET users charlie "Charlie's data" # Slot = hash("charlie") → Node C
 ✅ **Horizontal Scaling**: Large namespaces can utilize all cluster nodes
 ✅ **Load Balancing**: No single-node bottlenecks for popular namespaces
 ✅ **Redis Compatibility**: Uses standard Redis cluster redirects
-✅ **Transparent Operation**: Existing client code works unchanged
+✅ **Client Routing**: Clients that read `COMMAND` metadata can locate the fields used for routing.
 
 ### Demonstration
 

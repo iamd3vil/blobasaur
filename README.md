@@ -680,6 +680,7 @@ src/
 ├── http_server.rs       # HTTP metrics endpoint
 ├── cluster.rs           # Redis cluster protocol
 └── redis/               # Redis protocol implementation
+    ├── command.rs       # COMMAND metadata and routing keys
     ├── protocol.rs      # RESP parser
     └── integration_tests.rs
 ```
@@ -698,6 +699,9 @@ cargo test
 
 # Run with output
 cargo test -- --nocapture
+
+# Test redis-py 8.2.0 against three local cluster nodes (requires uv)
+cargo test --test cluster_routing_test redis_py -- --ignored
 ```
 
 The go-redis suite needs Go (version in `tests/goredis/go.mod`); the first run downloads the pinned go-redis module. Without Go, `cargo test` fails with a message explaining this. Set `BLOBASAUR_SKIP_GO_TESTS=1` to skip that suite.

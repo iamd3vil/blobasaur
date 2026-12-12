@@ -558,3 +558,49 @@ async fn ttl_reports_the_ttl_that_was_set() {
         );
     }
 }
+
+#[tokio::test]
+async fn command_info_preserves_unknown_names_and_standalone_hash_keys() {
+    let server = start(None).await;
+    let mut client = server.connect().await;
+    client
+        .send(&request(&[
+            b"COMMAND", b"INFO", b"unknown", b"\xff", b"HGET",
+        ]))
+        .await;
+    assert_eq!(client.line().await.as_deref(), Some("*3"));
+    assert_eq!(client.line().await.as_deref(), Some("$-1"));
+    assert_eq!(client.line().await.as_deref(), Some("$-1"));
+    assert_eq!(client.line().await.as_deref(), Some("*6"));
+    assert_eq!(client.bulk().await, b"hget");
+    for line in [":3", "*1", "+readonly", ":1", ":1", ":1"] {
+        assert_eq!(client.line().await.as_deref(), Some(line));
+    }
+    client
+        .send(&request(&[
+            b"COMMAND", b"GETKEYS", b"HSET", b"ns", b"field", b"\xff",
+        ]))
+        .await;
+    assert_eq!(client.line().await.as_deref(), Some("*1"));
+    assert_eq!(client.bulk().await, b"ns");
+}
+
+#[tokio::test]
+async fn command_rejects_invalid_requests() {
+    let server = start(None).await;
+    let cases: &[&[&[u8]]] = &[
+        &[b"COMMAND", b"unknown"],
+        &[b"COMMAND", b"GETKEYS"],
+        &[b"COMMAND", b"GETKEYS", b"unknown"],
+        &[b"COMMAND", b"GETKEYS", b"PING"],
+        &[b"COMMAND", b"GETKEYS", b"GET"],
+        &[b"COMMAND", b"GETKEYS", b"GET", b"k", b"extra"],
+        &[b"COMMAND", b"GETKEYS", b"SET", b"k"],
+    ];
+    for case in cases {
+        assert!(
+            server.call(case).await.unwrap().starts_with("-ERR "),
+            "{case:?}"
+        );
+    }
+}
