@@ -314,16 +314,11 @@ impl AppState {
                     .parse()
                     .expect("Invalid Redis server address");
 
-                match ClusterManager::new(cluster_config, gossip_bind_addr, redis_addr).await {
-                    Ok(manager) => {
-                        tracing::info!("Cluster manager initialized successfully");
-                        Some(manager)
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to initialize cluster manager: {}", e);
-                        None
-                    }
-                }
+                // A standalone server would accept writes for other nodes' slots.
+                let manager = ClusterManager::new(cluster_config, gossip_bind_addr, redis_addr)
+                    .await
+                    .map_err(|e| miette!("Failed to initialize cluster manager: {e}"))?;
+                Some(manager)
             } else {
                 None
             }
@@ -831,6 +826,32 @@ mod tests {
             .expect("failed to read auto_vacuum mode");
         pool.close().await;
         mode
+    }
+
+    #[tokio::test]
+    async fn unresolvable_advertise_addr_fails_startup_instead_of_disabling_clustering() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_cfg(dir.path().to_string_lossy().into_owned(), 1);
+        cfg.cluster = Some(crate::config::ClusterConfig {
+            enabled: true,
+            node_id: "node-a".to_string(),
+            seeds: vec![],
+            port: 0,
+            slots: None,
+            slot_ranges: None,
+            gossip_interval_ms: None,
+            // An invalid hostname fails locally without relying on external DNS.
+            advertise_addr: Some("bad host:6379".to_string()),
+        });
+        let err = AppState::new(cfg, &mut Vec::new())
+            .await
+            .err()
+            .expect("startup should fail");
+        assert!(
+            err.to_string()
+                .contains("cluster.advertise_addr 'bad host:6379'"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

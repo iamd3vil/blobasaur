@@ -117,7 +117,13 @@ Blobasaur uses two types of ports:
 
 - **Redis Protocol Port (`addr`)**: Where clients connect for Redis operations (6381, 6382, 6383)
 - **Gossip Port (`port`)**: For inter-node communication and cluster discovery (7001, 7002, 7003)
-- **Advertise Address (`advertise_addr`)**: The Redis address that clients should use to connect to this node (uses Redis port, not gossip port)
+- **Advertise Address (`advertise_addr`)**: The IP or hostname clients use to reach this node, for example `node-1.example.com:6381`. If you omit the port, Blobasaur uses the Redis port from `addr`.
+
+Blobasaur resolves the hostname once at startup and advertises the first IPv4
+address to clients and peers. Clients connect to the Redis port over TCP, and
+peers use the same IP with the gossip port over UDP. Choose a name that points
+to this node and an IP reachable by both. If resolution fails, startup fails.
+Restart the node to pick up a DNS change.
 
 ## Starting the Cluster
 

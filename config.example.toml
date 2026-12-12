@@ -132,7 +132,7 @@ addr = "0.0.0.0:9090" # Address for metrics HTTP server
 # enabled = true
 # node_id = "node1"                      # Unique identifier for this node
 # seeds = ["127.0.0.1:7002"]             # Other cluster nodes for gossip discovery
-# advertise_addr = "127.0.0.1:6379"      # Redis address advertised to clients
+# advertise_addr = "127.0.0.1:6379"      # Redis IP:port or hostname:port, resolved once at startup
 # port = 7001                            # Gossip port for cluster communication (separate from Redis port)
 #
 # # Hash slot ranges owned by this node (0-16383 total)
