@@ -450,7 +450,7 @@ fn build_sqlite_connect_options(cfg: &Cfg, shard_id: usize) -> SqliteConnectOpti
     let db_path = format!("{}/shard_{}.db", cfg.data_dir, shard_id);
 
     // Get SQLite configuration with defaults
-    let cache_size_mb = cfg.sqlite_cache_size_per_connection_mb();
+    let cache_size_kb = cfg.sqlite_cache_size_per_connection_kb();
     let busy_timeout_ms = cfg.sqlite_busy_timeout_ms();
     let synchronous = cfg.sqlite_synchronous();
     let mmap_size = cfg.sqlite_mmap_per_connection_bytes();
@@ -463,7 +463,7 @@ fn build_sqlite_connect_options(cfg: &Cfg, shard_id: usize) -> SqliteConnectOpti
     // No auto_vacuum here: see AppState::new.
     connect_options = connect_options
         .pragma("synchronous", synchronous.as_str())
-        .pragma("cache_size", format!("-{}", cache_size_mb * 1024))
+        .pragma("cache_size", (-cache_size_kb).to_string())
         .pragma("foreign_keys", "true");
 
     if mmap_size > 0 {
@@ -1121,5 +1121,53 @@ mod tests {
         assert_eq!(rebooted.shard_key_count(0), 3);
         assert_eq!(rebooted.shard_key_count(1), 1);
         assert_eq!(rebooted.total_key_count(), 4);
+    }
+
+    #[tokio::test]
+    async fn sqlite_connect_options_apply_kb_cache_size_without_zeroing_or_overflow() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().to_string_lossy().into_owned();
+
+        // 8 shards * (20 read + 1 writer + 1 check) = 176 connections -> 581 KB each.
+        let mut sub_mb_cfg = test_cfg(data_dir.clone(), 8);
+        sub_mb_cfg.sqlite = Some(crate::config::SqliteConfig {
+            cache_size_mb: Some(100),
+            busy_timeout_ms: None,
+            synchronous: None,
+            mmap_size: None,
+            max_connections: Some(20),
+            auto_upgrade_legacy_auto_vacuum: None,
+            auto_upgrade_legacy_auto_vacuum_concurrency: None,
+        });
+        let pool = SqlitePool::connect_with(build_sqlite_connect_options(&sub_mb_cfg, 0))
+            .await
+            .unwrap();
+        let cache_size: i64 = sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cache_size, -581);
+        pool.close().await;
+
+        // Large budget must clamp cleanly instead of overflowing i32 * 1024.
+        let mut large_cfg = test_cfg(data_dir, 1);
+        large_cfg.sqlite = Some(crate::config::SqliteConfig {
+            cache_size_mb: Some(i32::MAX),
+            busy_timeout_ms: None,
+            synchronous: None,
+            mmap_size: None,
+            max_connections: Some(1),
+            auto_upgrade_legacy_auto_vacuum: None,
+            auto_upgrade_legacy_auto_vacuum_concurrency: None,
+        });
+        let pool = SqlitePool::connect_with(build_sqlite_connect_options(&large_cfg, 1))
+            .await
+            .unwrap();
+        let cache_size: i64 = sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cache_size, -(i32::MAX as i64));
+        pool.close().await;
     }
 }
