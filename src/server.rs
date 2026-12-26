@@ -1,7 +1,7 @@
 use crate::AppState;
 use crate::cluster::{ClusterManager, SlotRange};
 use crate::config::Cfg;
-use crate::metrics::Timer;
+use crate::metrics::{CommandKind, Timer};
 use crate::redis::command;
 use crate::redis::protocol::ExpireOption;
 use crate::redis::{
@@ -390,13 +390,13 @@ async fn handle_redis_command(
     command: RedisCommand,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let timer = Timer::start();
-    let cmd_name = command.name();
+    let command_kind = CommandKind::from(&command);
 
     let result = handle_redis_command_inner(stream, state, client, command).await;
 
     // Record command metrics
     state.commands_processed.fetch_add(1, Ordering::Relaxed);
-    state.metrics.record_command(&cmd_name, timer.start);
+    state.metrics.record_command(command_kind, timer.start);
 
     if result.is_err() {
         state.metrics.record_error("protocol");

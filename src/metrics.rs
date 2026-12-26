@@ -10,6 +10,8 @@ use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use miette::Result;
 use sqlx::{Sqlite, SqlitePool, pool::PoolConnection};
 
+use crate::redis::RedisCommand;
+
 const VALUE_SIZE_METRIC: &str = "blobasaur_value_size_bytes";
 const STORED_VALUE_SIZE_METRIC: &str = "blobasaur_stored_value_size_bytes";
 
@@ -29,6 +31,66 @@ const LATENCY_BUCKETS: &[f64] = &[
     0.0001, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
     30.0,
 ];
+
+/// Command bucket used by [`Metrics::record_command`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind {
+    Get,
+    Set,
+    Del,
+    Exists,
+    HGet,
+    HSet,
+    HDel,
+    HExists,
+    Ping,
+    Info,
+    Cluster,
+    Other,
+    Unknown,
+}
+
+impl From<&RedisCommand> for CommandKind {
+    fn from(command: &RedisCommand) -> Self {
+        match command {
+            RedisCommand::Get { .. } => Self::Get,
+            RedisCommand::Set { .. } => Self::Set,
+            RedisCommand::Del { .. } => Self::Del,
+            RedisCommand::Exists { .. } => Self::Exists,
+            RedisCommand::HGet { .. } => Self::HGet,
+            RedisCommand::HSet { .. } => Self::HSet,
+            RedisCommand::HDel { .. } => Self::HDel,
+            RedisCommand::HExists { .. } => Self::HExists,
+            RedisCommand::Ping { .. } => Self::Ping,
+            RedisCommand::Info { .. } => Self::Info,
+            RedisCommand::ClusterNodes
+            | RedisCommand::ClusterInfo
+            | RedisCommand::ClusterSlots
+            | RedisCommand::ClusterAddSlots { .. }
+            | RedisCommand::ClusterDelSlots { .. }
+            | RedisCommand::ClusterKeySlot { .. } => Self::Cluster,
+            RedisCommand::HSetEx { .. }
+            | RedisCommand::HExpire { .. }
+            | RedisCommand::HExpireAt { .. }
+            | RedisCommand::Ttl { .. }
+            | RedisCommand::Expire { .. }
+            | RedisCommand::Command
+            | RedisCommand::CommandCount
+            | RedisCommand::CommandInfo(_)
+            | RedisCommand::CommandGetKeys(_)
+            | RedisCommand::BlobasaurVacuum { .. }
+            | RedisCommand::Hello { .. }
+            | RedisCommand::ClientId
+            | RedisCommand::ClientInfo
+            | RedisCommand::ClientGetName
+            | RedisCommand::ClientSetName(_)
+            | RedisCommand::ClientSetLibName(_)
+            | RedisCommand::ClientSetLibVer(_)
+            | RedisCommand::Quit => Self::Other,
+            RedisCommand::Unknown(_) => Self::Unknown,
+        }
+    }
+}
 
 /// Metrics collector for the blobasaur Redis server
 #[derive(Clone)]
@@ -173,53 +235,54 @@ impl Metrics {
     }
 
     /// Record a command execution
-    pub fn record_command(&self, command: &str, start_time: Instant) {
+    pub fn record_command(&self, kind: CommandKind, start_time: Instant) {
         let duration = start_time.elapsed().as_secs_f64();
 
         self.commands_total.increment(1);
         self.command_duration_seconds.record(duration);
 
-        match command.to_uppercase().as_str() {
-            "GET" => {
+        match kind {
+            CommandKind::Get => {
                 self.commands_get_total.increment(1);
                 self.get_duration_seconds.record(duration);
             }
-            "SET" => {
+            CommandKind::Set => {
                 self.commands_set_total.increment(1);
                 self.set_duration_seconds.record(duration);
             }
-            "DEL" => {
+            CommandKind::Del => {
                 self.commands_del_total.increment(1);
                 self.del_duration_seconds.record(duration);
             }
-            "EXISTS" => {
+            CommandKind::Exists => {
                 self.commands_exists_total.increment(1);
             }
-            "HGET" => {
+            CommandKind::HGet => {
                 self.commands_hget_total.increment(1);
                 self.hget_duration_seconds.record(duration);
             }
-            "HSET" => {
+            CommandKind::HSet => {
                 self.commands_hset_total.increment(1);
                 self.hset_duration_seconds.record(duration);
             }
-            "HDEL" => {
+            CommandKind::HDel => {
                 self.commands_hdel_total.increment(1);
                 self.hdel_duration_seconds.record(duration);
             }
-            "HEXISTS" => {
+            CommandKind::HExists => {
                 self.commands_hexists_total.increment(1);
             }
-            "PING" => {
+            CommandKind::Ping => {
                 self.commands_ping_total.increment(1);
             }
-            "INFO" => {
+            CommandKind::Info => {
                 self.commands_info_total.increment(1);
             }
-            cmd if cmd.starts_with("CLUSTER") => {
+            CommandKind::Cluster => {
                 self.commands_cluster_total.increment(1);
             }
-            _ => {
+            CommandKind::Other => {}
+            CommandKind::Unknown => {
                 self.commands_unknown_total.increment(1);
             }
         }
@@ -622,7 +685,11 @@ pub(crate) fn rendered_value(output: &str, series: &str) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_tokio_metrics, sqlite_error_kind};
+    use std::time::Instant;
+
+    use super::{CommandKind, Metrics, append_tokio_metrics, rendered_value, sqlite_error_kind};
+    use crate::redis::{RedisCommand, VacuumCommandMode, VacuumShardTarget};
+    use metrics_exporter_prometheus::PrometheusBuilder;
     use tokio::runtime::{Builder, RuntimeMetrics};
 
     fn snapshot(runtime: &RuntimeMetrics) -> String {
@@ -731,6 +798,98 @@ mod tests {
                 "blobasaur_tokio_worker_busy_duration_seconds_total{worker=\"0\"}",
             ),
             metrics.worker_total_busy_duration(0).as_secs_f64(),
+        );
+    }
+
+    #[test]
+    fn supported_commands_without_dedicated_counters_are_not_counted_as_unknown() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let supported = [
+            RedisCommand::Ttl {
+                key: "k".to_string(),
+            },
+            RedisCommand::Expire {
+                key: "k".to_string(),
+                seconds: 10,
+            },
+            RedisCommand::HSetEx {
+                key: "h".to_string(),
+                fnx: false,
+                fxx: false,
+                expire_option: None,
+                fields: vec![],
+            },
+            RedisCommand::HExpire {
+                key: "h".to_string(),
+                seconds: 10,
+                condition: None,
+                fields: vec![],
+            },
+            RedisCommand::HExpireAt {
+                key: "h".to_string(),
+                unix_time_seconds: 100,
+                condition: None,
+                fields: vec![],
+            },
+            RedisCommand::Command,
+            RedisCommand::Hello {
+                protover: Some(2),
+                setname: None,
+            },
+            RedisCommand::ClientId,
+            RedisCommand::Quit,
+            RedisCommand::BlobasaurVacuum {
+                target: VacuumShardTarget::All,
+                mode: VacuumCommandMode::Incremental,
+                budget_mb: 16,
+                dry_run: true,
+            },
+        ];
+
+        metrics::with_local_recorder(&recorder, || {
+            let m = Metrics::new();
+            for cmd in &supported {
+                m.record_command(CommandKind::from(cmd), Instant::now());
+            }
+        });
+
+        let output = recorder.handle().render();
+        assert_eq!(
+            rendered_value(&output, "blobasaur_commands_total"),
+            supported.len() as f64
+        );
+        assert_eq!(
+            rendered_value(&output, "blobasaur_commands_unknown_total"),
+            0.0
+        );
+    }
+
+    #[test]
+    fn unknown_commands_including_bad_cluster_subcommands_increment_unknown_counter() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let commands = [
+            RedisCommand::ClusterInfo,
+            RedisCommand::Unknown("CLUSTER BOGUS".to_string()),
+            RedisCommand::Unknown("CLUSTERFOO".to_string()),
+            RedisCommand::Unknown("NOTACMD".to_string()),
+        ];
+
+        metrics::with_local_recorder(&recorder, || {
+            let m = Metrics::new();
+            for cmd in &commands {
+                m.record_command(CommandKind::from(cmd), Instant::now());
+            }
+        });
+
+        let output = recorder.handle().render();
+        assert_eq!(rendered_value(&output, "blobasaur_commands_total"), 4.0);
+        assert_eq!(
+            rendered_value(&output, "blobasaur_commands_cluster_total"),
+            1.0
+        );
+        assert_eq!(
+            rendered_value(&output, "blobasaur_commands_unknown_total"),
+            3.0
         );
     }
 }
