@@ -265,7 +265,7 @@ impl Cfg {
         // Print SQLite configuration
         let cache_total_mb = cfg.sqlite_cache_total_mb();
         let cache_per_shard_mb = cfg.sqlite_cache_size_per_shard_mb();
-        let cache_per_connection_mb = cfg.sqlite_cache_size_per_connection_mb();
+        let cache_per_connection_kb = cfg.sqlite_cache_size_per_connection_kb();
         let busy_timeout = cfg.sqlite_busy_timeout_ms();
         let synchronous = cfg.sqlite_synchronous();
         let mmap_total_mb = cfg.sqlite_mmap_total_mb();
@@ -280,8 +280,8 @@ impl Cfg {
 
         println!("SQLite configuration:");
         println!(
-            "  cache_size: {} MB total ({} MB per shard, {} MB per connection; floor)",
-            cache_total_mb, cache_per_shard_mb, cache_per_connection_mb
+            "  cache_size: {} MB total ({} MB per shard, {} KB per connection; floor)",
+            cache_total_mb, cache_per_shard_mb, cache_per_connection_kb
         );
         println!("  busy_timeout: {} ms", busy_timeout);
         println!("  synchronous: {}", synchronous.as_str());
@@ -360,21 +360,21 @@ impl Cfg {
         per_shard.clamp(i32::MIN as i64, i32::MAX as i64).max(0) as i32
     }
 
-    /// Derived SQLite cache size in MB per connection (floor division).
-    pub fn sqlite_cache_size_per_connection_mb(&self) -> i32 {
-        let total = self.sqlite_cache_total_mb();
-        if total <= 0 {
+    /// Derived SQLite cache size in KB per connection (at least 1 KB when a
+    /// positive total budget is configured).
+    pub fn sqlite_cache_size_per_connection_kb(&self) -> i32 {
+        let total_mb = self.sqlite_cache_total_mb();
+        if total_mb <= 0 {
             return 0;
         }
 
-        let shards = self.num_shards.max(1) as i64;
-        let connections = self.sqlite_total_pool_connections_per_shard().max(1) as i64;
+        let shards = self.num_shards.max(1) as u128;
+        let connections = self.sqlite_total_pool_connections_per_shard().max(1) as u128;
         let divisor = shards.saturating_mul(connections);
+        let total_kb = (total_mb as u128) * 1024;
 
-        let per_connection = (total as i64) / divisor;
-        per_connection
-            .clamp(i32::MIN as i64, i32::MAX as i64)
-            .max(0) as i32
+        let per_connection_kb = (total_kb / divisor).max(1);
+        per_connection_kb.min(i32::MAX as u128) as i32
     }
 
     /// Write ops each shard can queue (default: 1024)
@@ -597,5 +597,67 @@ mod tests {
         let bad = "algorithm = \"zstd\"\nlevel = 99\n";
         assert!(load_with_compression(&format!("enabled = true\n{bad}")).is_err());
         assert!(load_with_compression(&format!("enabled = false\n{bad}")).is_ok());
+    }
+
+    fn cfg_for_cache(num_shards: usize, cache_size_mb: Option<i32>, max_connections: u32) -> Cfg {
+        Cfg {
+            data_dir: "data".to_string(),
+            num_shards,
+            storage_compression: None,
+            async_write: None,
+            batch_size: None,
+            batch_timeout_ms: None,
+            write_queue_capacity: None,
+            addr: None,
+            cluster: None,
+            metrics: None,
+            shutdown_timeout_secs: None,
+            max_request_size_mb: None,
+            cleanup_chunk_size: None,
+            cleanup_interval_secs: None,
+            sqlite: Some(SqliteConfig {
+                cache_size_mb,
+                busy_timeout_ms: None,
+                synchronous: None,
+                mmap_size: None,
+                max_connections: Some(max_connections),
+                auto_upgrade_legacy_auto_vacuum: None,
+                auto_upgrade_legacy_auto_vacuum_concurrency: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn sqlite_cache_size_per_connection_kb_preserves_sub_mb_budgets() {
+        // 8 shards * (20 read + 1 writer + 1 check) = 176 connections;
+        // 100 MB * 1024 / 176 = 581 KB (used to floor to 0 MB).
+        let cfg = cfg_for_cache(8, Some(100), 20);
+        assert_eq!(cfg.sqlite_cache_size_per_connection_kb(), 581);
+
+        // 4 shards * 12 connections = 48; 400 MB * 1024 / 48 = 8533 KB.
+        let cfg = cfg_for_cache(4, Some(400), 10);
+        assert_eq!(cfg.sqlite_cache_size_per_connection_kb(), 8533);
+
+        // Positive budget smaller than 1 KB per connection still keeps a 1 KB floor.
+        let cfg = cfg_for_cache(100, Some(1), 20);
+        assert_eq!(cfg.sqlite_cache_size_per_connection_kb(), 1);
+    }
+
+    #[test]
+    fn sqlite_cache_size_per_connection_kb_handles_zero_negative_and_overflow() {
+        assert_eq!(
+            cfg_for_cache(4, Some(0), 10).sqlite_cache_size_per_connection_kb(),
+            0
+        );
+        assert_eq!(
+            cfg_for_cache(4, Some(-50), 10).sqlite_cache_size_per_connection_kb(),
+            0
+        );
+
+        // 1 shard * 3 connections with i32::MAX MB would overflow i32 when converted to KB.
+        assert_eq!(
+            cfg_for_cache(1, Some(i32::MAX), 1).sqlite_cache_size_per_connection_kb(),
+            i32::MAX
+        );
     }
 }
