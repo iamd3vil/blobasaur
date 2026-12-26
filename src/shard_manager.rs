@@ -31,6 +31,16 @@ const NAMESPACED_TABLES_QUERY: &str = "SELECT name FROM sqlite_master \
       AND LOWER(name) LIKE 'blobs\\_%' ESCAPE '\\' \
     ORDER BY name";
 
+/// Lists `blobs_*` tables with their `blob_namespaces` entries in a single
+/// snapshot so cleanup doesn't miss mappings for newly created namespaces.
+const NAMESPACED_TABLES_WITH_NAMESPACE_QUERY: &str = "SELECT m.name, bn.namespace \
+    FROM sqlite_master AS m \
+    LEFT JOIN blob_namespaces AS bn \
+      ON LOWER(bn.table_name) = LOWER(m.name) \
+    WHERE m.type = 'table' \
+      AND LOWER(m.name) LIKE 'blobs\\_%' ESCAPE '\\' \
+    ORDER BY m.name";
+
 // Message type for writer consumers
 pub enum ShardWriteOperation {
     Set {
@@ -2477,27 +2487,55 @@ fn expired_select_sql(escaped_table: &str) -> String {
     )
 }
 
-/// Deletes expired rows from `table` in chunks of `chunk_size`, skipping any
-/// key currently present in `inflight_cache` so a stalled reader cannot miss an
-/// intermediate expired row while a newer async write for the same key is still
-/// queued. The cleanup shares the shard's single writer connection, so each
-/// chunk acquires and releases it: the pool hands out connections in FIFO order,
-/// letting a waiting writer batch run between chunks instead of stalling behind
-/// one long DELETE. Each chunk's rows are added to `deleted` as they go, so a
-/// later failing chunk doesn't lose the count.
-#[allow(clippy::too_many_arguments)]
+/// Table to clean up and the inflight cache that guards it. Pairing the
+/// namespace with `inflight_hcache` avoids checking unprefixed keys by mistake.
+enum CleanupTarget<'a> {
+    Blobs(&'a Cache<String, Pending>),
+    Namespace {
+        table_name: &'a str,
+        namespace: &'a str,
+        inflight_hcache: &'a Cache<String, Pending>,
+    },
+}
+
+impl<'a> CleanupTarget<'a> {
+    fn table_name(&self) -> &'a str {
+        match self {
+            Self::Blobs(_) => "blobs",
+            Self::Namespace { table_name, .. } => table_name,
+        }
+    }
+
+    fn is_inflight(&self, key: &str) -> bool {
+        match self {
+            Self::Blobs(cache) => cache.contains_key(key),
+            Self::Namespace {
+                namespace,
+                inflight_hcache,
+                ..
+            } => inflight_hcache.contains_key(&namespaced_key(namespace, key)),
+        }
+    }
+}
+
+/// Deletes expired rows from `target` in chunks of `chunk_size`, skipping any
+/// key currently present in its inflight cache so a stalled reader cannot miss
+/// an intermediate expired row while a newer async write for the same key is
+/// still queued. The cleanup shares the shard's single writer connection, so
+/// each chunk acquires and releases it: the pool hands out connections in FIFO
+/// order, letting a waiting writer batch run between chunks instead of stalling
+/// behind one long DELETE. Each chunk's rows are added to `deleted` as they go,
+/// so a later failing chunk doesn't lose the count.
 async fn delete_expired(
     pool: &SqlitePool,
-    table: &str,
+    target: CleanupTarget<'_>,
     now: i64,
     chunk_size: u32,
     deleted_counter: &Counter,
-    inflight_cache: &Cache<String, Pending>,
-    namespace: Option<&str>,
     key_count: &AtomicI64,
 ) -> Result<u64, sqlx::Error> {
     const MAX_IN_PARAMS: usize = 500;
-    let escaped = table.replace('"', "\"\"");
+    let escaped = target.table_name().replace('"', "\"\"");
     let select_query = expired_select_sql(&escaped);
     let mut total = 0;
     // Keyset cursor in the expires_at index's own order, so each chunk is an
@@ -2522,11 +2560,7 @@ async fn delete_expired(
 
         let mut to_delete: Vec<i64> = Vec::with_capacity(fetched);
         for (rowid, key, _) in candidates {
-            let is_inflight = match namespace {
-                Some(ns) => inflight_cache.contains_key(&namespaced_key(ns, &key)),
-                None => inflight_cache.contains_key(&key),
-            };
-            if !is_inflight {
+            if !target.is_inflight(&key) {
                 to_delete.push(rowid);
             }
         }
@@ -2556,6 +2590,92 @@ async fn delete_expired(
     }
 }
 
+/// Runs one cleanup pass across `blobs` and any mapped `blobs_*` tables.
+/// Skips namespaced tables we can't map back to a namespace so we never
+/// bypass `inflight_hcache`.
+#[allow(clippy::too_many_arguments)]
+async fn run_cleanup_pass(
+    shard_id: usize,
+    pool: &SqlitePool,
+    now: i64,
+    chunk_size: u32,
+    inflight_cache: &Cache<String, Pending>,
+    inflight_hcache: &Cache<String, Pending>,
+    key_count: &AtomicI64,
+    shard_metrics: &ShardMetrics,
+) {
+    let started = std::time::Instant::now();
+    let mut ok = true;
+
+    let mut namespaced_tables: Vec<(String, String)> = Vec::new();
+    match sqlx::query_as::<_, (String, Option<String>)>(NAMESPACED_TABLES_WITH_NAMESPACE_QUERY)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => {
+            for (table_name, namespace) in rows {
+                if let Some(namespace) = namespace {
+                    namespaced_tables.push((table_name, namespace));
+                } else {
+                    tracing::error!(
+                        "[Shard {}] Skipping cleanup of namespaced table {}: missing blob_namespaces mapping",
+                        shard_id,
+                        table_name
+                    );
+                    shard_metrics.record_cleanup_error("discover");
+                    ok = false;
+                }
+            }
+        }
+        Err(e) => {
+            tracing::error!(
+                "[Shard {}] Error querying table names for cleanup: {}",
+                shard_id,
+                e
+            );
+            shard_metrics.record_cleanup_error("discover");
+            ok = false;
+        }
+    }
+
+    let targets =
+        std::iter::once(CleanupTarget::Blobs(inflight_cache)).chain(namespaced_tables.iter().map(
+            |(table_name, namespace)| CleanupTarget::Namespace {
+                table_name,
+                namespace,
+                inflight_hcache,
+            },
+        ));
+
+    for target in targets {
+        let table_name = target.table_name();
+        let deleted = &shard_metrics.cleanup_deleted_keys_total;
+        match delete_expired(pool, target, now, chunk_size, deleted, key_count).await {
+            Ok(deleted_count) => {
+                if deleted_count > 0 {
+                    tracing::info!(
+                        "[Shard {}] Cleaned up {} expired keys from table {}",
+                        shard_id,
+                        deleted_count,
+                        table_name
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::error!(
+                    "[Shard {}] Error during cleanup of table {}: {}",
+                    shard_id,
+                    table_name,
+                    e
+                );
+                shard_metrics.record_cleanup_error("delete");
+                ok = false;
+            }
+        }
+    }
+    shard_metrics.record_cleanup(ok, started.elapsed());
+}
+
 /// Background task to clean up expired keys from a shard
 pub async fn shard_cleanup_task(
     shard_id: usize,
@@ -2577,89 +2697,18 @@ pub async fn shard_cleanup_task(
 
     loop {
         interval.tick().await;
-
-        let started = std::time::Instant::now();
-        let mut ok = true;
         let now = chrono::Utc::now().timestamp();
-
-        // The main blobs table plus every namespaced "blobs_*" table with its
-        // original namespace name (when mapped in blob_namespaces) so we can
-        // skip fields that still have a pending write in inflight_hcache.
-        let mut tables: Vec<(String, Option<String>)> = vec![("blobs".to_string(), None)];
-        let ns_map: std::collections::HashMap<String, String> =
-            sqlx::query_as::<_, (String, String)>(
-                "SELECT table_name, namespace FROM blob_namespaces",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(table, ns)| (table.to_ascii_lowercase(), ns))
-            .collect();
-
-        match sqlx::query_as::<_, (String,)>(NAMESPACED_TABLES_QUERY)
-            .fetch_all(&pool)
-            .await
-        {
-            Ok(names) => {
-                for (name,) in names {
-                    let ns = ns_map.get(&name.to_ascii_lowercase()).cloned();
-                    tables.push((name, ns));
-                }
-            }
-            Err(e) => {
-                tracing::error!(
-                    "[Shard {}] Error querying table names for cleanup: {}",
-                    shard_id,
-                    e
-                );
-                shard_metrics.record_cleanup_error("discover");
-                ok = false;
-            }
-        }
-
-        for (table_name, namespace) in tables {
-            let deleted = &shard_metrics.cleanup_deleted_keys_total;
-            let cache = if table_name == "blobs" {
-                &inflight_cache
-            } else {
-                &inflight_hcache
-            };
-            match delete_expired(
-                &pool,
-                &table_name,
-                now,
-                chunk_size,
-                deleted,
-                cache,
-                namespace.as_deref(),
-                &key_count,
-            )
-            .await
-            {
-                Ok(deleted_count) => {
-                    if deleted_count > 0 {
-                        tracing::info!(
-                            "[Shard {}] Cleaned up {} expired keys from table {}",
-                            shard_id,
-                            deleted_count,
-                            table_name
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::error!(
-                        "[Shard {}] Error during cleanup of table {}: {}",
-                        shard_id,
-                        table_name,
-                        e
-                    );
-                    shard_metrics.record_cleanup_error("delete");
-                    ok = false;
-                }
-            }
-        }
-        shard_metrics.record_cleanup(ok, started.elapsed());
+        run_cleanup_pass(
+            shard_id,
+            &pool,
+            now,
+            chunk_size,
+            &inflight_cache,
+            &inflight_hcache,
+            &key_count,
+            &shard_metrics,
+        )
+        .await;
     }
 }
 
@@ -2897,12 +2946,10 @@ mod tests {
         let key_count = AtomicI64::new(i64::from(expired) + 2);
         let deleted = delete_expired(
             &pool,
-            "blobs",
+            CleanupTarget::Blobs(&cache),
             now,
             chunk_size,
             &Counter::noop(),
-            &cache,
-            None,
             &key_count,
         )
         .await
@@ -2981,12 +3028,10 @@ mod tests {
         let key_count = AtomicI64::new(3);
         let deleted = delete_expired(
             &pool,
-            "blobs",
+            CleanupTarget::Blobs(&cache),
             now,
             1,
             &Counter::noop(),
-            &cache,
-            None,
             &key_count,
         )
         .await
@@ -3029,12 +3074,14 @@ mod tests {
         let ns_key_count = AtomicI64::new(2);
         let deleted = delete_expired(
             &pool,
-            &ns_table,
+            CleanupTarget::Namespace {
+                table_name: &ns_table,
+                namespace: "ns",
+                inflight_hcache: &hcache,
+            },
             now,
             1,
             &Counter::noop(),
-            &hcache,
-            Some("ns"),
             &ns_key_count,
         )
         .await
@@ -3047,6 +3094,377 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(remaining, vec![("queued_f".into(),)]);
+    }
+
+    async fn create_namespaced_test_table(
+        pool: &SqlitePool,
+        namespace: &str,
+        record_metadata: bool,
+    ) -> String {
+        let table = namespace_table(namespace);
+        sqlx::query(&format!(
+            "CREATE TABLE {table} (
+                key TEXT PRIMARY KEY,
+                data BLOB,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                expires_at INTEGER,
+                version INTEGER NOT NULL DEFAULT 0
+            )"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+        let index = namespace_index(&table);
+        sqlx::query(&format!(
+            "CREATE INDEX {index} ON {table}(expires_at) WHERE expires_at IS NOT NULL"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+        if record_metadata {
+            sqlx::query(CREATE_BLOB_NAMESPACES_TABLE)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO blob_namespaces (namespace, table_name) VALUES (?, ?)")
+                .bind(namespace)
+                .bind(&table)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        table
+    }
+
+    #[tokio::test]
+    async fn cleanup_pass_sweeps_blobs_and_case_distinct_namespaces_while_skipping_inflight() {
+        let (_dir, pool) = create_test_pool().await;
+        let upper_table = create_namespaced_test_table(&pool, "Users", true).await;
+        let lower_table = create_namespaced_test_table(&pool, "users", true).await;
+
+        let now = 1_000;
+        sqlx::query(
+            "INSERT INTO blobs (key, data, created_at, updated_at, expires_at)
+             VALUES ('expired', x'00', 0, 0, 100),
+                    ('inflight', x'00', 0, 0, 100),
+                    ('live', x'00', 0, 0, 2000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for table in [&upper_table, &lower_table] {
+            sqlx::query(&format!(
+                "INSERT INTO {table} (key, data, created_at, updated_at, expires_at)
+                 VALUES ('expired', x'00', 0, 0, 100),
+                        ('inflight', x'00', 0, 0, 100),
+                        ('live', x'00', 0, 0, 2000)"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let cache: Cache<String, Pending> = Cache::builder().build();
+        let hcache: Cache<String, Pending> = Cache::builder().build();
+        cache
+            .insert(
+                "inflight".to_string(),
+                Pending::Value {
+                    data: Bytes::from_static(b"v2"),
+                    expires_at: None,
+                    token: next_pending_token(),
+                },
+            )
+            .await;
+        // Only "Users:inflight" is queued; "users:inflight" should still be removed.
+        hcache
+            .insert(
+                namespaced_key("Users", "inflight"),
+                Pending::Value {
+                    data: Bytes::from_static(b"v2"),
+                    expires_at: None,
+                    token: next_pending_token(),
+                },
+            )
+            .await;
+
+        let key_count = AtomicI64::new(9);
+        let output = {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let shard_metrics = ShardMetrics::new(0);
+            run_cleanup_pass(
+                0,
+                &pool,
+                now,
+                2,
+                &cache,
+                &hcache,
+                &key_count,
+                &shard_metrics,
+            )
+            .await;
+            recorder.handle().render()
+        };
+
+        assert_eq!(key_count.load(Ordering::Relaxed), 5);
+        let blobs_keys: Vec<(String,)> = sqlx::query_as("SELECT key FROM blobs ORDER BY key")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(blobs_keys, vec![("inflight".into(),), ("live".into(),)]);
+
+        let upper_keys: Vec<(String,)> =
+            sqlx::query_as(&format!("SELECT key FROM {upper_table} ORDER BY key"))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(upper_keys, vec![("inflight".into(),), ("live".into(),)]);
+
+        let lower_keys: Vec<(String,)> =
+            sqlx::query_as(&format!("SELECT key FROM {lower_table} ORDER BY key"))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(lower_keys, vec![("live".into(),)]);
+
+        assert_eq!(
+            crate::metrics::rendered_value(
+                &output,
+                r#"blobasaur_cleanup_deleted_keys_total{shard="0"}"#,
+            ),
+            4.0
+        );
+        assert_eq!(
+            crate::metrics::rendered_value(
+                &output,
+                r#"blobasaur_cleanup_duration_seconds_count{shard="0",result="ok"}"#,
+            ),
+            1.0
+        );
+        assert!(
+            !output.contains("blobasaur_cleanup_errors_total"),
+            "unexpected cleanup errors:\n{output}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_pass_preserves_inflight_hash_fields_when_blob_namespaces_query_fails() {
+        let (_dir, pool) = create_test_pool().await;
+        // No blob_namespaces table, so the discovery query fails.
+        let ns_table = create_namespaced_test_table(&pool, "sessions", false).await;
+
+        let now = 1_000;
+        sqlx::query(
+            "INSERT INTO blobs (key, data, created_at, updated_at, expires_at)
+             VALUES ('expired_blob', x'00', 0, 0, 100)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO {ns_table} (key, data, created_at, updated_at, expires_at)
+             VALUES ('queued_f', x'00', 0, 0, 100)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let cache: Cache<String, Pending> = Cache::builder().build();
+        let hcache: Cache<String, Pending> = Cache::builder().build();
+        hcache
+            .insert(
+                namespaced_key("sessions", "queued_f"),
+                Pending::Value {
+                    data: Bytes::from_static(b"v2"),
+                    expires_at: None,
+                    token: next_pending_token(),
+                },
+            )
+            .await;
+
+        let key_count = AtomicI64::new(2);
+        let output = {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let shard_metrics = ShardMetrics::new(0);
+            run_cleanup_pass(
+                0,
+                &pool,
+                now,
+                10,
+                &cache,
+                &hcache,
+                &key_count,
+                &shard_metrics,
+            )
+            .await;
+            recorder.handle().render()
+        };
+
+        // blobs still gets cleaned up; the unmapped table is skipped.
+        assert_eq!(key_count.load(Ordering::Relaxed), 1);
+        let blobs_keys: Vec<(String,)> = sqlx::query_as("SELECT key FROM blobs")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(blobs_keys.is_empty());
+
+        let ns_keys: Vec<(String,)> = sqlx::query_as(&format!("SELECT key FROM {ns_table}"))
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ns_keys, vec![("queued_f".into(),)]);
+
+        assert_eq!(
+            crate::metrics::rendered_value(
+                &output,
+                r#"blobasaur_cleanup_errors_total{shard="0",stage="discover"}"#,
+            ),
+            1.0
+        );
+        assert_eq!(
+            crate::metrics::rendered_value(
+                &output,
+                r#"blobasaur_cleanup_duration_seconds_count{shard="0",result="error"}"#,
+            ),
+            1.0
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_pass_skips_unmapped_namespace_table_and_still_sweeps_mapped_ones() {
+        let (_dir, pool) = create_test_pool().await;
+        let mapped_table = create_namespaced_test_table(&pool, "mapped", true).await;
+        let unmapped_table = create_namespaced_test_table(&pool, "sessions", false).await;
+
+        let now = 1_000;
+        sqlx::query(&format!(
+            "INSERT INTO {mapped_table} (key, data, created_at, updated_at, expires_at)
+             VALUES ('gone', x'00', 0, 0, 100), ('keep', x'00', 0, 0, 100)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "INSERT INTO {unmapped_table} (key, data, created_at, updated_at, expires_at)
+             VALUES ('queued_f', x'00', 0, 0, 100)"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let cache: Cache<String, Pending> = Cache::builder().build();
+        let hcache: Cache<String, Pending> = Cache::builder().build();
+        hcache
+            .insert(
+                namespaced_key("mapped", "keep"),
+                Pending::Value {
+                    data: Bytes::from_static(b"v2"),
+                    expires_at: None,
+                    token: next_pending_token(),
+                },
+            )
+            .await;
+        hcache
+            .insert(
+                namespaced_key("sessions", "queued_f"),
+                Pending::Value {
+                    data: Bytes::from_static(b"v2"),
+                    expires_at: None,
+                    token: next_pending_token(),
+                },
+            )
+            .await;
+
+        let key_count = AtomicI64::new(3);
+        let output = {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let shard_metrics = ShardMetrics::new(0);
+            run_cleanup_pass(
+                0,
+                &pool,
+                now,
+                10,
+                &cache,
+                &hcache,
+                &key_count,
+                &shard_metrics,
+            )
+            .await;
+            recorder.handle().render()
+        };
+
+        assert_eq!(key_count.load(Ordering::Relaxed), 2);
+        let mapped_keys: Vec<(String,)> =
+            sqlx::query_as(&format!("SELECT key FROM {mapped_table} ORDER BY key"))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(mapped_keys, vec![("keep".into(),)]);
+
+        let unmapped_keys: Vec<(String,)> =
+            sqlx::query_as(&format!("SELECT key FROM {unmapped_table}"))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(unmapped_keys, vec![("queued_f".into(),)]);
+
+        assert_eq!(
+            crate::metrics::rendered_value(
+                &output,
+                r#"blobasaur_cleanup_errors_total{shard="0",stage="discover"}"#,
+            ),
+            1.0
+        );
+        assert_eq!(
+            crate::metrics::rendered_value(
+                &output,
+                r#"blobasaur_cleanup_duration_seconds_count{shard="0",result="error"}"#,
+            ),
+            1.0
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_discovery_reads_sqlite_master_and_blob_namespaces_in_one_snapshot() {
+        let (_dir, pool) = create_test_pool().await;
+        sqlx::query(CREATE_BLOB_NAMESPACES_TABLE)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut writer_conn = pool.acquire().await.unwrap();
+        let mut tx = writer_conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let mut known_tables = HashSet::new();
+        let mut created_tables = Vec::new();
+        ensure_namespaced_table_exists(&mut tx, "FreshNs", &mut known_tables, &mut created_tables)
+            .await
+            .unwrap();
+
+        // Uncommitted writer tx: neither the table nor its mapping is visible yet.
+        let before_commit: Vec<(String, Option<String>)> =
+            sqlx::query_as(NAMESPACED_TABLES_WITH_NAMESPACE_QUERY)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert!(before_commit.is_empty());
+
+        tx.commit().await.unwrap();
+        drop(writer_conn);
+
+        // Once committed, both show up together in the same query.
+        let after_commit: Vec<(String, Option<String>)> =
+            sqlx::query_as(NAMESPACED_TABLES_WITH_NAMESPACE_QUERY)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            after_commit,
+            vec![(namespace_table("FreshNs"), Some("FreshNs".to_string()))]
+        );
     }
 
     #[test]
@@ -3602,20 +4020,29 @@ mod tests {
             let key_count = AtomicI64::new(3);
             // Chunk size 1: the count accumulates per chunk.
             assert_eq!(
-                delete_expired(&pool, "blobs", 10, 1, &counter, &cache, None, &key_count)
-                    .await
-                    .unwrap(),
+                delete_expired(
+                    &pool,
+                    CleanupTarget::Blobs(&cache),
+                    10,
+                    1,
+                    &counter,
+                    &key_count
+                )
+                .await
+                .unwrap(),
                 2
             );
             assert_eq!(key_count.load(Ordering::Relaxed), 1);
             let missing = delete_expired(
                 &pool,
-                "blobs_missing",
+                CleanupTarget::Namespace {
+                    table_name: "blobs_missing",
+                    namespace: "missing",
+                    inflight_hcache: &cache,
+                },
                 10,
                 1,
                 &counter,
-                &cache,
-                None,
                 &key_count,
             )
             .await;
