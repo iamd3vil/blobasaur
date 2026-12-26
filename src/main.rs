@@ -1,4 +1,9 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
@@ -30,6 +35,7 @@ use app_state::AppState;
 use gumdrop::Options;
 use tokio_util::sync::CancellationToken;
 
+const DEFAULT_REDIS_PORT: u16 = 6379;
 const DEFAULT_NODE_CONCURRENCY: usize = 1;
 const DEFAULT_SHARD_CONCURRENCY: usize = 1;
 // Shards are vacuumed serially, so the per-node timeout must cover every shard on the node.
@@ -341,27 +347,73 @@ fn resolve_target_nodes(
     let mut nodes = Vec::new();
 
     if let Some(cfg) = cfg {
-        // Prefer cluster advertise_addr (the publicly reachable address) over bind addr
-        // to avoid duplicates when both resolve to the same server (e.g. bind 0.0.0.0:6379
-        // plus advertised 10.0.0.1:6379).
+        let default_port = configured_redis_port(cfg);
+
+        // Only use advertise_addr when clustering is actually enabled, and fall
+        // back to cfg.addr if it's blank.
         let resolved = cfg
             .cluster
             .as_ref()
+            .filter(|c| c.enabled)
             .and_then(|c| c.advertise_addr.as_deref())
-            .or(cfg.addr.as_deref());
+            .and_then(|addr| normalize_advertise_address(addr, default_port))
+            .or_else(|| cfg.addr.as_deref().and_then(normalize_node_address));
 
-        if let Some(addr) = resolved
-            && let Some(normalized) = normalize_node_address(addr)
-        {
+        if let Some(normalized) = resolved {
             nodes.push(normalized);
         }
     }
 
     if nodes.is_empty() {
-        nodes.push("127.0.0.1:6379".to_string());
+        nodes.push(format!("127.0.0.1:{DEFAULT_REDIS_PORT}"));
     }
 
     Ok(dedupe_nodes(nodes))
+}
+
+fn configured_redis_port(cfg: &config::Cfg) -> u16 {
+    let Some(addr) = cfg.addr.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_REDIS_PORT;
+    };
+
+    if let Ok(sock) = addr.parse::<SocketAddr>() {
+        return sock.port();
+    }
+
+    if addr.parse::<IpAddr>().is_err()
+        && let Some((_, port)) = addr.rsplit_once(':')
+        && let Ok(port) = port.parse::<u16>()
+    {
+        return port;
+    }
+
+    DEFAULT_REDIS_PORT
+}
+
+fn normalize_advertise_address(raw: &str, default_port: u16) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if trimmed.parse::<SocketAddr>().is_ok() {
+        return normalize_node_address(trimmed);
+    }
+
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        let with_port = SocketAddr::new(ip, default_port).to_string();
+        return normalize_node_address(&with_port);
+    }
+
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return normalize_node_address(&format!("{trimmed}:{default_port}"));
+    }
+
+    if trimmed.contains(':') {
+        normalize_node_address(trimmed)
+    } else {
+        normalize_node_address(&format!("{trimmed}:{default_port}"))
+    }
 }
 
 fn parse_node_list(raw: &str) -> Vec<String> {
@@ -943,6 +995,125 @@ mod tests {
         // Should return only the advertise_addr, not both addresses
         let nodes = resolve_target_nodes(None, Some(&cfg)).unwrap();
         assert_eq!(nodes, vec!["10.0.0.1:6379".to_string()]);
+    }
+
+    #[test]
+    fn resolve_target_nodes_ignores_advertise_addr_when_cluster_disabled() {
+        let cfg = config::Cfg {
+            data_dir: "./data".to_string(),
+            num_shards: 4,
+            storage_compression: None,
+            async_write: None,
+            batch_size: None,
+            batch_timeout_ms: None,
+            write_queue_capacity: None,
+            addr: Some("0.0.0.0:6381".to_string()),
+            cluster: Some(config::ClusterConfig {
+                enabled: false,
+                node_id: "node1".to_string(),
+                seeds: vec![],
+                port: 7946,
+                slots: None,
+                slot_ranges: None,
+                gossip_interval_ms: None,
+                advertise_addr: Some("10.0.0.1:6379".to_string()),
+            }),
+            metrics: None,
+            shutdown_timeout_secs: None,
+            max_request_size_mb: None,
+            cleanup_chunk_size: None,
+            cleanup_interval_secs: None,
+            sqlite: None,
+        };
+
+        let nodes = resolve_target_nodes(None, Some(&cfg)).unwrap();
+        assert_eq!(nodes, vec!["127.0.0.1:6381".to_string()]);
+    }
+
+    #[test]
+    fn resolve_target_nodes_falls_back_to_bind_addr_when_advertise_addr_is_blank() {
+        let cfg = config::Cfg {
+            data_dir: "./data".to_string(),
+            num_shards: 4,
+            storage_compression: None,
+            async_write: None,
+            batch_size: None,
+            batch_timeout_ms: None,
+            write_queue_capacity: None,
+            addr: Some("0.0.0.0:6381".to_string()),
+            cluster: Some(config::ClusterConfig {
+                enabled: true,
+                node_id: "node1".to_string(),
+                seeds: vec![],
+                port: 7946,
+                slots: None,
+                slot_ranges: None,
+                gossip_interval_ms: None,
+                advertise_addr: Some("   ".to_string()),
+            }),
+            metrics: None,
+            shutdown_timeout_secs: None,
+            max_request_size_mb: None,
+            cleanup_chunk_size: None,
+            cleanup_interval_secs: None,
+            sqlite: None,
+        };
+
+        let nodes = resolve_target_nodes(None, Some(&cfg)).unwrap();
+        assert_eq!(nodes, vec!["127.0.0.1:6381".to_string()]);
+    }
+
+    #[test]
+    fn resolve_target_nodes_inherits_port_for_portless_advertise_addr() {
+        let cases = [
+            (Some("0.0.0.0:6381"), "10.0.0.1", "10.0.0.1:6381"),
+            (
+                Some("0.0.0.0:6381"),
+                "node-1.example.com",
+                "node-1.example.com:6381",
+            ),
+            (Some("0.0.0.0:6381"), "::1", "[::1]:6381"),
+            (Some("0.0.0.0:6381"), "[::1]", "[::1]:6381"),
+            (Some("localhost:6382"), "10.0.0.1", "10.0.0.1:6382"),
+            (None, "10.0.0.1", "10.0.0.1:6379"),
+            (Some("0.0.0.0:6381"), "10.0.0.1:6390", "10.0.0.1:6390"),
+        ];
+
+        for (bind_addr, advertise_addr, expected) in cases {
+            let cfg = config::Cfg {
+                data_dir: "./data".to_string(),
+                num_shards: 4,
+                storage_compression: None,
+                async_write: None,
+                batch_size: None,
+                batch_timeout_ms: None,
+                write_queue_capacity: None,
+                addr: bind_addr.map(str::to_string),
+                cluster: Some(config::ClusterConfig {
+                    enabled: true,
+                    node_id: "node1".to_string(),
+                    seeds: vec![],
+                    port: 7946,
+                    slots: None,
+                    slot_ranges: None,
+                    gossip_interval_ms: None,
+                    advertise_addr: Some(advertise_addr.to_string()),
+                }),
+                metrics: None,
+                shutdown_timeout_secs: None,
+                max_request_size_mb: None,
+                cleanup_chunk_size: None,
+                cleanup_interval_secs: None,
+                sqlite: None,
+            };
+
+            let nodes = resolve_target_nodes(None, Some(&cfg)).unwrap();
+            assert_eq!(
+                nodes,
+                vec![expected.to_string()],
+                "bind={bind_addr:?} advertise={advertise_addr}"
+            );
+        }
     }
 
     #[test]

@@ -79,7 +79,7 @@ blobasaur shard vacuum --all-shards [OPTIONS]
 
 When `--nodes` is omitted, the CLI resolves target nodes from your `config.toml`:
 
-1. If `[cluster].advertise_addr` is set, use that (the publicly reachable address).
+1. If `[cluster]` is enabled and `advertise_addr` is set, use that (inheriting the port from `addr`, or `6379` if omitted).
 2. Otherwise, use `addr` from the top-level config.
 3. If neither is set, fall back to `127.0.0.1:6379`.
 
