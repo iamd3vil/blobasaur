@@ -803,7 +803,7 @@ async fn migrate_shard_schema_inner(
         if old_table != new_table {
             let escaped_old = old_table.replace('"', "\"\"");
             let rename_sql = format!("ALTER TABLE \"{escaped_old}\" RENAME TO \"{temp_table}\"");
-            sqlx::query(&rename_sql)
+            sqlx::query(sqlx::AssertSqlSafe(rename_sql))
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| {
@@ -823,7 +823,7 @@ async fn migrate_shard_schema_inner(
     for (old_table, _, temp_table, new_table) in &planned {
         if old_table != new_table {
             let rename_sql = format!("ALTER TABLE \"{temp_table}\" RENAME TO \"{new_table}\"");
-            sqlx::query(&rename_sql)
+            sqlx::query(sqlx::AssertSqlSafe(rename_sql))
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| {
@@ -872,7 +872,7 @@ async fn migrate_shard_schema_inner(
             let index_sql = format!(
                 "CREATE INDEX IF NOT EXISTS {index_name} ON {new_table}(expires_at) WHERE expires_at IS NOT NULL"
             );
-            sqlx::query(&index_sql)
+            sqlx::query(sqlx::AssertSqlSafe(index_sql))
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| {
@@ -905,16 +905,18 @@ async fn migrate_shard_schema_inner(
     // conflicting or orphan rows in blob_namespaces cannot slip into v1.
     validate_v1_shard_metadata(&mut tx, shard_id).await?;
 
-    sqlx::query(&format!("PRAGMA user_version = {SHARD_SCHEMA_VERSION}"))
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| {
-            miette!(
-                "failed to update user_version for shard {}: {}",
-                shard_id,
-                e
-            )
-        })?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA user_version = {SHARD_SCHEMA_VERSION}"
+    )))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| {
+        miette!(
+            "failed to update user_version for shard {}: {}",
+            shard_id,
+            e
+        )
+    })?;
     tx.commit().await.map_err(|e| {
         miette!(
             "failed to commit schema migration for shard {}: {}",
@@ -1518,14 +1520,18 @@ async fn process_batch(
 
                     // Check if record exists to determine if this is an insert or update
                     let query = format!("SELECT 1 FROM {} WHERE key = ?", table_name);
-                    match sqlx::query(&query).bind(key).fetch_optional(&mut *tx).await {
+                    match sqlx::query(sqlx::AssertSqlSafe(query))
+                        .bind(key)
+                        .fetch_optional(&mut *tx)
+                        .await
+                    {
                         Ok(Some(_)) => {
                             // KEEPTTL preserves only a live field's deadline.
                             let update_query = format!(
                                 "UPDATE {} SET data = ?, updated_at = ?, expires_at = CASE WHEN ? AND expires_at > ? THEN expires_at END, version = version + 1 WHERE key = ?",
                                 table_name
                             );
-                            sqlx::query(&update_query)
+                            sqlx::query(sqlx::AssertSqlSafe(update_query))
                                 .bind(value)
                                 .bind(now)
                                 .bind(*keep_ttl)
@@ -1551,7 +1557,7 @@ async fn process_batch(
                                 "INSERT INTO {} (key, data, created_at, updated_at, expires_at, version) VALUES (?, ?, ?, ?, NULL, 0)",
                                 table_name
                             );
-                            sqlx::query(&insert_query)
+                            sqlx::query(sqlx::AssertSqlSafe(insert_query))
                                 .bind(key)
                                 .bind(value)
                                 .bind(now)
@@ -1619,14 +1625,18 @@ async fn process_batch(
 
                     // Check if record exists to determine if this is an insert or update
                     let query = format!("SELECT 1 FROM {} WHERE key = ?", table_name);
-                    match sqlx::query(&query).bind(key).fetch_optional(&mut *tx).await {
+                    match sqlx::query(sqlx::AssertSqlSafe(query))
+                        .bind(key)
+                        .fetch_optional(&mut *tx)
+                        .await
+                    {
                         Ok(Some(_)) => {
                             // Update existing record with expiration
                             let update_query = format!(
                                 "UPDATE {} SET data = ?, updated_at = ?, expires_at = ?, version = version + 1 WHERE key = ?",
                                 table_name
                             );
-                            sqlx::query(&update_query)
+                            sqlx::query(sqlx::AssertSqlSafe(update_query))
                                 .bind(value)
                                 .bind(now)
                                 .bind(*expires_at)
@@ -1651,7 +1661,7 @@ async fn process_batch(
                                 "INSERT INTO {} (key, data, created_at, updated_at, expires_at, version) VALUES (?, ?, ?, ?, ?, 0)",
                                 table_name
                             );
-                            sqlx::query(&insert_query)
+                            sqlx::query(sqlx::AssertSqlSafe(insert_query))
                                 .bind(key)
                                 .bind(value)
                                 .bind(now)
@@ -1698,7 +1708,11 @@ async fn process_batch(
                 // after a failed commit (see process_batch). A missing table
                 // means the field doesn't exist: nothing to delete.
                 let delete_query = format!("DELETE FROM {} WHERE key = ?", table_name);
-                match sqlx::query(&delete_query).bind(key).execute(&mut *tx).await {
+                match sqlx::query(sqlx::AssertSqlSafe(delete_query))
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await
+                {
                     Ok(res) => {
                         batch_delta -= res.rows_affected() as i64;
                         Ok(())
@@ -1990,7 +2004,7 @@ async fn handle_hexpire_operation(
         "SELECT expires_at FROM {} WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
         table_name
     );
-    match sqlx::query_as::<_, (Option<i64>,)>(&select_query)
+    match sqlx::query_as::<_, (Option<i64>,)>(sqlx::AssertSqlSafe(select_query))
         .bind(key)
         .bind(now)
         .fetch_optional(&mut **tx)
@@ -2022,7 +2036,7 @@ async fn handle_hexpire_operation(
             if expires_at <= now {
                 // Immediate/past expiration deletes the field.
                 let delete_query = format!("DELETE FROM {} WHERE key = ?", table_name);
-                match sqlx::query(&delete_query)
+                match sqlx::query(sqlx::AssertSqlSafe(delete_query))
                     .bind(key)
                     .execute(&mut **tx)
                     .await
@@ -2045,7 +2059,7 @@ async fn handle_hexpire_operation(
             } else {
                 let update_query =
                     format!("UPDATE {} SET expires_at = ? WHERE key = ?", table_name);
-                match sqlx::query(&update_query)
+                match sqlx::query(sqlx::AssertSqlSafe(update_query))
                     .bind(expires_at)
                     .bind(key)
                     .execute(&mut **tx)
@@ -2217,7 +2231,8 @@ async fn execute_vacuum(
                 if let Some(pages_to_vacuum) = incremental_pages_requested {
                     if pages_to_vacuum > 0 {
                         let query = format!("PRAGMA incremental_vacuum({})", pages_to_vacuum);
-                        if let Err(e) = sqlx::query(&query).execute(pool).await {
+                        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(query)).execute(pool).await
+                        {
                             errors.push(format!(
                                 "incremental_vacuum({}) failed: {}",
                                 pages_to_vacuum, e
@@ -2390,7 +2405,10 @@ async fn ensure_namespaced_table_exists(
             )",
             table_name
         );
-        if let Err(e) = sqlx::query(&create_query).execute(&mut *sp).await {
+        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(create_query))
+            .execute(&mut *sp)
+            .await
+        {
             tracing::error!("Failed to create namespaced table {}: {}", table_name, e);
             return Err(format!("Failed to create table: {}", e));
         }
@@ -2401,7 +2419,10 @@ async fn ensure_namespaced_table_exists(
             "CREATE INDEX IF NOT EXISTS {} ON {}(expires_at) WHERE expires_at IS NOT NULL",
             index_name, table_name
         );
-        if let Err(e) = sqlx::query(&index_query).execute(&mut *sp).await {
+        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(index_query))
+            .execute(&mut *sp)
+            .await
+        {
             tracing::error!(
                 "Failed to create expires_at index for table {}: {}",
                 table_name,
@@ -2505,13 +2526,14 @@ async fn delete_expired(
     let mut cursor: (i64, i64) = (i64::MIN, 0);
     loop {
         let mut conn = pool.acquire().await?;
-        let candidates: Vec<(i64, String, i64)> = sqlx::query_as(&select_query)
-            .bind(now)
-            .bind(cursor.0)
-            .bind(cursor.1)
-            .bind(chunk_size)
-            .fetch_all(&mut *conn)
-            .await?;
+        let candidates: Vec<(i64, String, i64)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(select_query.as_str()))
+                .bind(now)
+                .bind(cursor.0)
+                .bind(cursor.1)
+                .bind(chunk_size)
+                .fetch_all(&mut *conn)
+                .await?;
 
         let fetched = candidates.len();
         if fetched == 0 {
@@ -2536,7 +2558,7 @@ async fn delete_expired(
             let delete_query = format!(
                 "DELETE FROM \"{escaped}\" WHERE rowid IN ({placeholders}) AND expires_at IS NOT NULL AND expires_at <= ?"
             );
-            let mut query = sqlx::query(&delete_query);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(delete_query));
             for rowid in batch {
                 query = query.bind(*rowid);
             }
@@ -2740,7 +2762,10 @@ mod tests {
                 "CREATE TRIGGER spoof BEFORE DELETE ON {raise_table} BEGIN SELECT RAISE(ABORT, 'no such table: {raise_table}'); END"
             ),
         ] {
-            sqlx::query(&sql).execute(&pool).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap();
         }
         let mut tables = HashSet::from(["blobs".to_string()]);
         let cache = Cache::new(16);
@@ -2808,10 +2833,11 @@ mod tests {
             raise_result.is_err(),
             "HDEL hid a trigger's error: {raise_result:?}"
         );
-        let keys: Vec<(String,)> = sqlx::query_as(&format!("SELECT key FROM {ns_table}"))
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+        let keys: Vec<(String,)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT key FROM {ns_table}")))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
         assert_eq!(keys, [("e".to_string(),)], "HDEL left its field in place");
     }
 
@@ -2928,10 +2954,10 @@ mod tests {
             .fetch_optional(&mut *conn)
             .await
             .unwrap();
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {}",
             expired_select_sql("blobs")
-        ))
+        )))
         .bind(0_i64)
         .bind(i64::MIN)
         .bind(0_i64)
@@ -3001,17 +3027,17 @@ mod tests {
 
         // Namespaced table: skips fields present in inflight_hcache.
         let ns_table = namespace_table("ns");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE {ns_table} (key TEXT PRIMARY KEY, data BLOB, created_at INTEGER NOT NULL, \
              updated_at INTEGER NOT NULL, expires_at INTEGER, version INTEGER NOT NULL DEFAULT 0)"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {ns_table} (key, data, created_at, updated_at, expires_at)
              VALUES ('gone', x'00', 0, 0, 100), ('queued_f', x'00', 0, 0, 100)"
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();
@@ -3041,11 +3067,12 @@ mod tests {
         .unwrap();
         assert_eq!(deleted, 1);
         assert_eq!(ns_key_count.load(Ordering::Relaxed), 1);
-        let remaining: Vec<(String,)> =
-            sqlx::query_as(&format!("SELECT key FROM {ns_table} ORDER BY key"))
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+        let remaining: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT key FROM {ns_table} ORDER BY key"
+        )))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         assert_eq!(remaining, vec![("queued_f".into(),)]);
     }
 
@@ -3414,11 +3441,12 @@ mod tests {
             .unwrap();
         assert_eq!(s_val, b"same");
         let ns_table = namespace_table("ns");
-        let (h_val,): (Vec<u8>,) =
-            sqlx::query_as(&format!("SELECT data FROM {ns_table} WHERE key = 'f'"))
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let (h_val,): (Vec<u8>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT data FROM {ns_table} WHERE key = 'f'"
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert!(h_val.is_empty());
     }
 
@@ -3768,10 +3796,11 @@ mod tests {
         drop(sender);
         writer.await.unwrap();
         let ns_table = namespace_table("ns");
-        let rows: Vec<(String,)> = sqlx::query_as(&format!("SELECT key FROM {ns_table}"))
-            .fetch_all(&pool)
-            .await
-            .unwrap();
+        let rows: Vec<(String,)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT key FROM {ns_table}")))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
         assert_eq!(rows, vec![("k".to_string(),)]);
         let meta: Vec<(String, String)> =
             sqlx::query_as("SELECT namespace, table_name FROM blob_namespaces")
@@ -4295,19 +4324,20 @@ mod tests {
         let users_table = namespace_table("users");
         let mixed_table = namespace_table("MixedCase");
 
-        let (alice_data,): (Vec<u8>,) = sqlx::query_as(&format!(
+        let (alice_data,): (Vec<u8>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT data FROM {users_table} WHERE key = 'alice'"
-        ))
+        )))
         .fetch_one(&mut conn)
         .await
         .unwrap();
         assert_eq!(alice_data, vec![1, 2]);
 
-        let (bob_data,): (Vec<u8>,) =
-            sqlx::query_as(&format!("SELECT data FROM {mixed_table} WHERE key = 'bob'"))
-                .fetch_one(&mut conn)
-                .await
-                .unwrap();
+        let (bob_data,): (Vec<u8>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT data FROM {mixed_table} WHERE key = 'bob'"
+        )))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
         assert_eq!(bob_data, vec![3, 4]);
 
         // Existing index on blobs_users was preserved without creating a duplicate;
@@ -4412,27 +4442,31 @@ mod tests {
             .execute(&mut conn_a)
             .await
             .unwrap();
-        sqlx::query(&format!("ALTER TABLE blobs_users RENAME TO {users_table}"))
-            .execute(&mut conn_a)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE blobs_users RENAME TO {users_table}"
+        )))
+        .execute(&mut conn_a)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO blob_namespaces (namespace, table_name) VALUES ('users', ?)")
             .bind(&users_table)
             .execute(&mut conn_a)
             .await
             .unwrap();
-        sqlx::query(&format!("PRAGMA user_version = {SHARD_SCHEMA_VERSION}"))
-            .execute(&mut conn_a)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA user_version = {SHARD_SCHEMA_VERSION}"
+        )))
+        .execute(&mut conn_a)
+        .await
+        .unwrap();
         sqlx::query("COMMIT").execute(&mut conn_a).await.unwrap();
 
         racer.await.unwrap();
 
         // Table must still be `users_table` (not double-hashed) with original payload.
-        let (data,): (Vec<u8>,) = sqlx::query_as(&format!(
+        let (data,): (Vec<u8>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT data FROM {users_table} WHERE key = 'alice'"
-        ))
+        )))
         .fetch_one(&mut conn_a)
         .await
         .unwrap();
@@ -4476,19 +4510,23 @@ mod tests {
                 "INSERT INTO {users_table} (key, data, created_at, updated_at, version) VALUES ('k', x'22', 1, 1, 0)"
             ),
         ] {
-            sqlx::query(sql).execute(&mut conn).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut conn)
+                .await
+                .unwrap();
         }
 
         migrate_shard_schema(&mut conn, 0).await.unwrap();
 
-        let (users_val,): (Vec<u8>,) =
-            sqlx::query_as(&format!("SELECT data FROM {users_table} WHERE key = 'k'"))
-                .fetch_one(&mut conn)
-                .await
-                .unwrap();
-        let (colliding_val,): (Vec<u8>,) = sqlx::query_as(&format!(
+        let (users_val,): (Vec<u8>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT data FROM {users_table} WHERE key = 'k'"
+        )))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let (colliding_val,): (Vec<u8>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT data FROM {colliding_final_table} WHERE key = 'k'"
-        ))
+        )))
         .fetch_one(&mut conn)
         .await
         .unwrap();
@@ -4535,10 +4573,10 @@ mod tests {
         );
 
         // Unsupported future schema versions must be rejected.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA user_version = {}",
             SHARD_SCHEMA_VERSION + 1
-        ))
+        )))
         .execute(&mut conn)
         .await
         .unwrap();
@@ -4573,11 +4611,12 @@ mod tests {
         migrate_shard_schema(&mut conn, 0).await.unwrap();
 
         let upper_table = namespace_table("Users");
-        let (val,): (Vec<u8>,) =
-            sqlx::query_as(&format!("SELECT data FROM {upper_table} WHERE key = 'a'"))
-                .fetch_one(&mut conn)
-                .await
-                .unwrap();
+        let (val,): (Vec<u8>,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT data FROM {upper_table} WHERE key = 'a'"
+        )))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
         assert_eq!(val, vec![0xfe]);
 
         // Dropping blob_namespaces on a v1 shard must fail startup validation instead of silently recreating it.
@@ -4628,20 +4667,24 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(&format!("PRAGMA user_version = {SHARD_SCHEMA_VERSION}"))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA user_version = {SHARD_SCHEMA_VERSION}"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
 
         // Pre-create a table occupying the index name that `failns` will try to create,
         // forcing CREATE INDEX inside ensure_namespaced_table_exists to fail after
         // CREATE TABLE succeeds.
         let fail_table = namespace_table("failns");
         let blocking_name = namespace_index(&fail_table);
-        sqlx::query(&format!("CREATE TABLE {blocking_name} (id INTEGER)"))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TABLE {blocking_name} (id INTEGER)"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let (set_tx, set_rx) = oneshot::channel();
         let (hset_tx, hset_rx) = oneshot::channel();
@@ -4787,10 +4830,10 @@ mod tests {
                     .execute(&pool)
                     .await
                     .unwrap();
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "CREATE TABLE {ns_table} (key TEXT PRIMARY KEY, data BLOB, created_at INTEGER NOT NULL, \
                      updated_at INTEGER NOT NULL, expires_at INTEGER, version INTEGER NOT NULL DEFAULT 0)"
-                ))
+                )))
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -4807,11 +4850,11 @@ mod tests {
                 .execute(&pool)
                 .await
                 .unwrap();
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "CREATE TRIGGER fail_hexpire AFTER DELETE ON {ns_table} \
                      WHEN OLD.key = 'f' \
                      BEGIN INSERT INTO fk_child VALUES (1); END"
-                ))
+                )))
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -4878,9 +4921,9 @@ mod tests {
                 drop(sender);
                 writer.await.unwrap();
 
-                let hblob: (Vec<u8>, Option<i64>) = sqlx::query_as(&format!(
+                let hblob: (Vec<u8>, Option<i64>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                     "SELECT data, expires_at FROM {ns_table} WHERE key = 'f'"
-                ))
+                )))
                 .fetch_one(&pool)
                 .await
                 .expect("HSetAsync must have committed before HExpire");
@@ -5188,10 +5231,12 @@ mod tests {
             .await
             .unwrap();
         let cap_pages = current_pages + 12;
-        let applied_cap: i64 = sqlx::query_scalar(&format!("PRAGMA max_page_count = {cap_pages}"))
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let applied_cap: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "PRAGMA max_page_count = {cap_pages}"
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(applied_cap, cap_pages);
 
         let (tx_ns, rx_ns) = oneshot::channel();
@@ -5345,10 +5390,12 @@ mod tests {
             .await
             .unwrap();
         let ns_table = namespace_table("rolled_back_ns");
-        let ns_rows: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {ns_table}"))
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let ns_rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {ns_table}"
+        )))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(db_rows, 1);
         assert_eq!(ns_rows, 1);
         assert_eq!(key_count.load(Ordering::Relaxed), 2);

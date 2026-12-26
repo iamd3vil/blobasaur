@@ -429,7 +429,7 @@ async fn count_shard_keys(pool: &SqlitePool, shard_id: usize) -> Result<i64> {
     for (table,) in tables {
         let escaped = table.replace('"', "\"\"");
         let query = format!("SELECT COUNT(*) FROM \"{escaped}\"");
-        let count: i64 = sqlx::query_scalar(&query)
+        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
             .fetch_one(pool)
             .await
             .map_err(|e| {
@@ -1062,7 +1062,7 @@ mod tests {
         .await
         .unwrap();
         let users_table = crate::shard_manager::namespace_table("users");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE {users_table} (
                 key TEXT PRIMARY KEY,
                 data BLOB,
@@ -1071,7 +1071,7 @@ mod tests {
                 expires_at INTEGER,
                 version INTEGER NOT NULL DEFAULT 0
              )"
-        ))
+        )))
         .execute(&initial.db_pools[0])
         .await
         .unwrap();
@@ -1080,10 +1080,10 @@ mod tests {
             .execute(&initial.db_pools[0])
             .await
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {users_table} (key, data, created_at, updated_at, expires_at, version)
              VALUES ('u1', x'03', 0, 0, NULL, 0)"
-        ))
+        )))
         .execute(&initial.db_pools[0])
         .await
         .unwrap();

@@ -157,7 +157,9 @@ async fn count_records_in_shards(
 
         if table_exists {
             let query = format!("SELECT COUNT(*) as count FROM {}", table_name);
-            let row = sqlx::query(&query).fetch_one(&pool).await?;
+            let row = sqlx::query(sqlx::AssertSqlSafe(query))
+                .fetch_one(&pool)
+                .await?;
             let count: i64 = row.get("count");
             total_count += count as usize;
         }
@@ -182,7 +184,10 @@ async fn verify_data_integrity(
         let pool = create_test_pool(db_path.to_str().unwrap()).await?;
 
         let query = format!("SELECT data FROM {} WHERE key = ?", table_name);
-        let row = sqlx::query(&query).bind(key).fetch_optional(&pool).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(key)
+            .fetch_optional(&pool)
+            .await?;
 
         if let Some(row) = row {
             let data: Vec<u8> = row.get("data");
@@ -605,15 +610,15 @@ async fn test_migration_preserves_schema_version_and_blob_namespaces()
         sqlx::query(blobasaur::shard_manager::CREATE_BLOB_NAMESPACES_TABLE)
             .execute(&pool)
             .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA user_version = {}",
             blobasaur::shard_manager::SHARD_SCHEMA_VERSION
-        ))
+        )))
         .execute(&pool)
         .await?;
 
         for (ns, table) in [("users", &users_table), ("Users", &upper_users_table)] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE TABLE IF NOT EXISTS {table} (
                     key TEXT PRIMARY KEY,
                     data BLOB,
@@ -622,7 +627,7 @@ async fn test_migration_preserves_schema_version_and_blob_namespaces()
                     expires_at INTEGER,
                     version INTEGER NOT NULL DEFAULT 0
                 )"
-            ))
+            )))
             .execute(&pool)
             .await?;
             sqlx::query(
@@ -636,16 +641,16 @@ async fn test_migration_preserves_schema_version_and_blob_namespaces()
 
         for key in &test_keys {
             if get_shard_for_key(key, old_shard_count) == shard_id {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {users_table} (key, data, created_at, updated_at, version) VALUES (?, ?, 0, 0, 1)"
-                ))
+                )))
                 .bind(key)
                 .bind(format!("lower_{key}").as_bytes())
                 .execute(&pool)
                 .await?;
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {upper_users_table} (key, data, created_at, updated_at, version) VALUES (?, ?, 0, 0, 1)"
-                ))
+                )))
                 .bind(key)
                 .bind(format!("upper_{key}").as_bytes())
                 .execute(&pool)
@@ -734,10 +739,10 @@ async fn test_migration_rejects_mismatched_destination_future_version_and_ambigu
         create_test_data(&temp_dir, 2, &["k1", "k2", "k3", "k4"]).await?;
         let dest_path = temp_dir.path().join("shard_2.db");
         let dest_pool = create_test_pool(dest_path.to_str().unwrap()).await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA user_version = {}",
             blobasaur::shard_manager::SHARD_SCHEMA_VERSION
-        ))
+        )))
         .execute(&dest_pool)
         .await?;
         dest_pool.close().await;
@@ -766,10 +771,10 @@ async fn test_migration_rejects_mismatched_destination_future_version_and_ambigu
         for shard_id in 0..2 {
             let db_path = temp_dir.path().join(format!("shard_{shard_id}.db"));
             let pool = create_test_pool(db_path.to_str().unwrap()).await?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "PRAGMA user_version = {}",
                 blobasaur::shard_manager::SHARD_SCHEMA_VERSION + 1
-            ))
+            )))
             .execute(&pool)
             .await?;
             pool.close().await;
@@ -799,10 +804,10 @@ async fn test_migration_rejects_mismatched_destination_future_version_and_ambigu
             )
             .execute(&pool)
             .await?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE TABLE {table} (key TEXT PRIMARY KEY, data BLOB, created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL, expires_at INTEGER, version INTEGER NOT NULL DEFAULT 0)"
-            ))
+            )))
             .execute(&pool)
             .await?;
             pool.close().await;
@@ -839,16 +844,16 @@ async fn test_migration_rejects_mismatched_destination_future_version_and_ambigu
             sqlx::query(blobasaur::shard_manager::CREATE_BLOB_NAMESPACES_TABLE)
                 .execute(&pool)
                 .await?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE TABLE {users_table} (key TEXT PRIMARY KEY, data BLOB, created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL, expires_at INTEGER, version INTEGER NOT NULL DEFAULT 0)"
-            ))
+            )))
             .execute(&pool)
             .await?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "PRAGMA user_version = {}",
                 blobasaur::shard_manager::SHARD_SCHEMA_VERSION
-            ))
+            )))
             .execute(&pool)
             .await?;
             pool.close().await;
@@ -901,10 +906,10 @@ async fn test_migration_rejects_mismatched_destination_future_version_and_ambigu
                 .bind(&users_table)
                 .execute(&pool)
                 .await?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "PRAGMA user_version = {}",
                 blobasaur::shard_manager::SHARD_SCHEMA_VERSION
-            ))
+            )))
             .execute(&pool)
             .await?;
             pool.close().await;
@@ -944,9 +949,11 @@ async fn test_migration_rejects_mismatched_destination_future_version_and_ambigu
             )
             .execute(&pool)
             .await?;
-            sqlx::query(&format!("PRAGMA user_version = {version}"))
-                .execute(&pool)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "PRAGMA user_version = {version}"
+            )))
+            .execute(&pool)
+            .await?;
             pool.close().await;
         }
 
@@ -981,10 +988,10 @@ async fn test_migration_rejects_mismatched_destination_future_version_and_ambigu
             )
             .execute(&pool)
             .await?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "CREATE TABLE {table} (key TEXT PRIMARY KEY, data BLOB, created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL, expires_at INTEGER, version INTEGER NOT NULL DEFAULT 0)"
-            ))
+            )))
             .execute(&pool)
             .await?;
             pool.close().await;

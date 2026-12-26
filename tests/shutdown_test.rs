@@ -97,16 +97,17 @@ async fn keys(dir: &Path, table: &str) -> HashSet<String> {
         let mut conn = SqliteConnection::connect(&shard_url(dir, shard))
             .await
             .unwrap();
-        let rows: Vec<(String,)> = sqlx::query_as(&format!("SELECT key FROM {table}"))
-            .fetch_all(&mut conn)
-            .await
-            .or_else(|e| match e {
-                sqlx::Error::Database(db) if db.message().contains("no such table") => {
-                    Ok(Vec::new())
-                }
-                e => Err(e),
-            })
-            .unwrap();
+        let rows: Vec<(String,)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT key FROM {table}")))
+                .fetch_all(&mut conn)
+                .await
+                .or_else(|e| match e {
+                    sqlx::Error::Database(db) if db.message().contains("no such table") => {
+                        Ok(Vec::new())
+                    }
+                    e => Err(e),
+                })
+                .unwrap();
         keys.extend(rows.into_iter().map(|(k,)| k));
     }
     keys

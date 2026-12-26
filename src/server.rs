@@ -1309,7 +1309,7 @@ async fn hash_field_live(
         "SELECT 1 FROM {} WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
         table_name
     );
-    match sqlx::query(&query)
+    match sqlx::query(sqlx::AssertSqlSafe(query))
         .bind(key)
         .bind(read_ts)
         .fetch_optional(pool)
@@ -1348,7 +1348,7 @@ async fn hash_field_live_expires_at(
         "SELECT expires_at FROM {} WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
         table_name
     );
-    match sqlx::query_as::<_, (Option<i64>,)>(&query)
+    match sqlx::query_as::<_, (Option<i64>,)>(sqlx::AssertSqlSafe(query))
         .bind(key)
         .bind(read_ts)
         .fetch_optional(pool)
@@ -1416,7 +1416,7 @@ async fn handle_hget(
         table_name
     );
 
-    let query = sqlx::query_as::<_, (Vec<u8>,)>(&query)
+    let query = sqlx::query_as::<_, (Vec<u8>,)>(sqlx::AssertSqlSafe(query))
         .bind(&key)
         .bind(read_ts);
     let shard_metrics = &state.shard_senders[shard_index].metrics;
@@ -1996,7 +1996,7 @@ async fn handle_hexists(
         table_name
     );
 
-    match sqlx::query(&query)
+    match sqlx::query(sqlx::AssertSqlSafe(query))
         .bind(&key)
         .bind(read_ts)
         .fetch_optional(pool)
@@ -3667,10 +3667,10 @@ mod tests {
         let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}?mode=rwc", db_path.display()))
             .await
             .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA user_version = {}",
             shard_manager::SHARD_SCHEMA_VERSION + 1
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();
@@ -3740,9 +3740,9 @@ mod tests {
             other => panic!("Expected HEXPIRE codes, got {:?}", other),
         }
         let ns_table = shard_manager::namespace_table("ns");
-        let (expires_at,): (i64,) = sqlx::query_as(&format!(
+        let (expires_at,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT expires_at FROM {ns_table} WHERE key = 'f'"
-        ))
+        )))
         .fetch_one(&ctx.state.db_pools[0])
         .await
         .unwrap();
@@ -4256,9 +4256,9 @@ mod tests {
         drop(read_conn);
 
         let users_table = shard_manager::namespace_table("users");
-        let remaining = sqlx::query_scalar::<_, i64>(&format!(
+        let remaining = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM {users_table} WHERE key = ?"
-        ))
+        )))
         .bind("alice")
         .fetch_one(&ctx.state.db_pools[0])
         .await
@@ -4324,18 +4324,18 @@ mod tests {
         drop(read_conn);
 
         let users_table = shard_manager::namespace_table("users");
-        let alice = sqlx::query_scalar::<_, Vec<u8>>(&format!(
+        let alice = sqlx::query_scalar::<_, Vec<u8>>(sqlx::AssertSqlSafe(format!(
             "SELECT data FROM {users_table} WHERE key = ?"
-        ))
+        )))
         .bind("alice")
         .fetch_one(&ctx.state.db_pools[0])
         .await
         .expect("read back alice");
         assert_eq!(alice, b"first");
 
-        let bob = sqlx::query_scalar::<_, Vec<u8>>(&format!(
+        let bob = sqlx::query_scalar::<_, Vec<u8>>(sqlx::AssertSqlSafe(format!(
             "SELECT data FROM {users_table} WHERE key = ?"
-        ))
+        )))
         .bind("bob")
         .fetch_one(&ctx.state.db_pools[0])
         .await
@@ -4520,16 +4520,16 @@ mod tests {
         .await
         .unwrap();
         let ns_table = shard_manager::namespace_table("ns");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE {ns_table} (key TEXT PRIMARY KEY, data BLOB, created_at INTEGER NOT NULL,
              updated_at INTEGER NOT NULL, expires_at INTEGER, version INTEGER NOT NULL DEFAULT 0)"
-        ))
+        )))
         .execute(pool)
         .await
         .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {ns_table} (key, data, created_at, updated_at) VALUES ('f', 'v', 0, 0)"
-        ))
+        )))
         .execute(pool)
         .await
         .unwrap();
@@ -4660,10 +4660,10 @@ mod tests {
         // second pipelined HSET cannot see a stale table-absent check if the
         // first HSET commits before pending_exists runs.
         let ns_table = shard_manager::namespace_table("ns");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE {ns_table} (key TEXT PRIMARY KEY, data BLOB, created_at INTEGER NOT NULL,
              updated_at INTEGER NOT NULL, expires_at INTEGER, version INTEGER NOT NULL DEFAULT 0)"
-        ))
+        )))
         .execute(&ctx.state.write_db_pools[0])
         .await
         .unwrap();
@@ -5639,9 +5639,9 @@ mod tests {
         let pool = &ctx.state.db_pools[shard_index];
         let past = chrono::Utc::now().timestamp() - 60;
         let ns_table = shard_manager::namespace_table("ns");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {ns_table} SET expires_at = ? WHERE key = ?"
-        ))
+        )))
         .bind(past)
         .bind("field1")
         .execute(pool)
@@ -5701,12 +5701,14 @@ mod tests {
 
     async fn set_expires_at(ctx: &TestContext, table: &str, key: &str, at: i64) {
         let pool = &ctx.state.db_pools[ctx.state.get_shard(key)];
-        sqlx::query(&format!("UPDATE {table} SET expires_at = ? WHERE key = ?"))
-            .bind(at)
-            .bind(key)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET expires_at = ? WHERE key = ?"
+        )))
+        .bind(at)
+        .bind(key)
+        .execute(pool)
+        .await
+        .unwrap();
     }
 
     fn past() -> i64 {
@@ -5770,9 +5772,9 @@ mod tests {
 
         assert_integer_response(run!(ctx, handle_hset("ns".into(), "f".into(), v(b"v2"))), 0);
         let pool = &ctx.state.db_pools[ctx.state.get_shard("f")];
-        let expires_at: Option<i64> = sqlx::query_scalar(&format!(
+        let expires_at: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT expires_at FROM {ns_table} WHERE key = 'f'"
-        ))
+        )))
         .fetch_one(pool)
         .await
         .unwrap();
@@ -5807,7 +5809,7 @@ mod tests {
             let pool = ctx.state.db_pools[ctx.state.get_shard(key)].clone();
             let query = format!("SELECT expires_at FROM {ns_table} WHERE key = ?");
             async move {
-                sqlx::query_scalar::<_, Option<i64>>(&query)
+                sqlx::query_scalar::<_, Option<i64>>(sqlx::AssertSqlSafe(query))
                     .bind(key)
                     .fetch_one(&pool)
                     .await
@@ -7046,10 +7048,10 @@ mod tests {
             .unwrap();
         assert!(matches!(reply, BytesFrame::Integer(1)), "{reply:?}");
         let table = shard_manager::namespace_table("h");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE TRIGGER fail_f0 BEFORE INSERT ON \"{table}\" WHEN NEW.key = 'f0' \
              BEGIN SELECT RAISE(ABORT, 'forced failure'); END"
-        ))
+        )))
         .execute(&state.write_db_pools[0])
         .await
         .unwrap();
@@ -7066,9 +7068,9 @@ mod tests {
         );
 
         // Every write the command sent has settled by the time it replied.
-        let (stored,): (i64,) = sqlx::query_as(&format!(
+        let (stored,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM \"{table}\" WHERE key LIKE 'f%'"
-        ))
+        )))
         .fetch_one(&state.write_db_pools[0])
         .await
         .unwrap();
