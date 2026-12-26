@@ -238,7 +238,10 @@ impl MigrationManager {
                             ),
                         )
                     })?;
-                sqlx::query(&format!("PRAGMA user_version = {}", schema_version))
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "PRAGMA user_version = {}",
+                    schema_version
+                )))
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| {
@@ -523,7 +526,10 @@ impl MigrationManager {
 
                 // Count records before migration
                 let count_query = format!("SELECT COUNT(*) as count FROM {}", table_name);
-                if let Ok(row) = sqlx::query(&count_query).fetch_one(&mut old_conn).await {
+                if let Ok(row) = sqlx::query(sqlx::AssertSqlSafe(count_query))
+                    .fetch_one(&mut old_conn)
+                    .await
+                {
                     let count: i64 = row.get("count");
                     tracing::info!(
                         "Table {} in old shard {} has {} records",
@@ -601,18 +607,21 @@ impl MigrationManager {
 
         let mut remaining: i64 = 0;
         for table_name in self.get_all_tables(&mut conn).await? {
-            let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {}", table_name))
-                .fetch_one(&mut conn)
-                .await
-                .map_err(|e| {
-                    sqlx_to_miette(
-                        e,
-                        &format!(
-                            "Failed to count records in table {} of shard {}",
-                            table_name, shard_id
-                        ),
-                    )
-                })?;
+            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {}",
+                table_name
+            )))
+            .fetch_one(&mut conn)
+            .await
+            .map_err(|e| {
+                sqlx_to_miette(
+                    e,
+                    &format!(
+                        "Failed to count records in table {} of shard {}",
+                        table_name, shard_id
+                    ),
+                )
+            })?;
             remaining += count;
         }
         conn.close().await.map_err(|e| {
@@ -733,7 +742,7 @@ impl MigrationManager {
     ) -> Result<()> {
         // First, read only keys to determine which ones need to be migrated
         let keys_query = format!("SELECT key FROM {}", table_name);
-        let key_rows = sqlx::query(&keys_query)
+        let key_rows = sqlx::query(sqlx::AssertSqlSafe(keys_query))
             .fetch_all(&mut *old_conn)
             .await
             .map_err(|e| {
@@ -866,7 +875,7 @@ impl MigrationManager {
                     table_name
                 );
 
-                sqlx::query(&create_query)
+                sqlx::query(sqlx::AssertSqlSafe(create_query))
                     .execute(&mut *ddl_tx)
                     .await
                     .map_err(|e| {
@@ -886,7 +895,7 @@ impl MigrationManager {
                     index_name, table_name
                 );
 
-                sqlx::query(&index_query)
+                sqlx::query(sqlx::AssertSqlSafe(index_query))
                     .execute(&mut *ddl_tx)
                     .await
                     .map_err(|e| {
@@ -981,7 +990,7 @@ impl MigrationManager {
                     table_name, placeholders
                 );
 
-                let mut query = sqlx::query(&batch_query);
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(batch_query));
                 for key in batch {
                     query = query.bind(key);
                 }
@@ -1016,7 +1025,7 @@ impl MigrationManager {
                     let expires_at: Option<i64> = record.get("expires_at");
                     let version: i64 = record.get("version");
 
-                    sqlx::query(&insert_query)
+                    sqlx::query(sqlx::AssertSqlSafe(insert_query.as_str()))
                         .bind(&key)
                         .bind(&data)
                         .bind(created_at)
@@ -1081,7 +1090,7 @@ impl MigrationManager {
                 let delete_query = format!("DELETE FROM {} WHERE key = ?", table_name);
 
                 for key in batch {
-                    sqlx::query(&delete_query)
+                    sqlx::query(sqlx::AssertSqlSafe(delete_query.as_str()))
                         .bind(key)
                         .execute(&mut *tx)
                         .await
@@ -1194,7 +1203,7 @@ impl MigrationManager {
 
             for table_name in tables {
                 let query = format!("SELECT COUNT(*) as count FROM {}", table_name);
-                let row = sqlx::query(&query)
+                let row = sqlx::query(sqlx::AssertSqlSafe(query))
                     .fetch_one(&mut new_conn)
                     .await
                     .map_err(|e| {
@@ -1233,7 +1242,7 @@ impl MigrationManager {
 
             for table_name in tables {
                 let query = format!("SELECT key FROM {}", table_name);
-                let rows = sqlx::query(&query)
+                let rows = sqlx::query(sqlx::AssertSqlSafe(query))
                     .fetch_all(&mut new_conn)
                     .await
                     .map_err(|e| {

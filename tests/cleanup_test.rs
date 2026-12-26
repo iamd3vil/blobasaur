@@ -52,7 +52,7 @@ async fn keys_on_disk(dir: &Path, table: &str) -> HashSet<String> {
     for shard in 0..NUM_SHARDS {
         let mut conn = connect(dir, shard).await;
         let rows: Vec<(String,)> = missing_table_ok(
-            sqlx::query_as(&format!("SELECT key FROM {table}"))
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT key FROM {table}")))
                 .fetch_all(&mut conn)
                 .await,
             table,
@@ -67,9 +67,9 @@ async fn expire_on_disk(dir: &Path, table: &str, prefix: &str) {
     for shard in 0..NUM_SHARDS {
         let mut conn = connect(dir, shard).await;
         missing_table_ok(
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {table} SET expires_at = 1 WHERE key LIKE ?"
-            ))
+            )))
             .bind(format!("{prefix}%"))
             .execute(&mut conn)
             .await
