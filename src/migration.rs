@@ -1,8 +1,8 @@
 use crate::shard_manager::shard_file_options;
 use miette::{Context, IntoDiagnostic, Result};
 use mpchash::HashRing;
-use sqlx::sqlite::{SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Connection, Row, SqliteConnection, SqlitePool};
+use sqlx::sqlite::SqliteJournalMode;
+use sqlx::{Connection, Row, SqliteConnection};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::path::Path;
@@ -47,9 +47,9 @@ fn sqlite_auto_vacuum_mode_name(mode: i64) -> &'static str {
     }
 }
 
-async fn warn_if_auto_vacuum_not_incremental(pool: &SqlitePool, shard_id: usize) {
+async fn warn_if_auto_vacuum_not_incremental(conn: &mut SqliteConnection, shard_id: usize) {
     match sqlx::query_scalar::<_, i64>("PRAGMA auto_vacuum")
-        .fetch_one(pool)
+        .fetch_one(conn)
         .await
     {
         Ok(SQLITE_AUTO_VACUUM_INCREMENTAL) => {}
@@ -112,7 +112,7 @@ impl MigrationManager {
         token.node().0 as usize
     }
 
-    async fn create_connection_pool(&self, shard_id: usize) -> Result<SqlitePool> {
+    async fn open_shard_connection(&self, shard_id: usize) -> Result<SqliteConnection> {
         let db_path = format!("{}/shard_{}.db", self.data_dir, shard_id);
 
         // Use recommended SQLite settings for migration operations
@@ -127,18 +127,18 @@ impl MigrationManager {
             .pragma("temp_store", "MEMORY")
             .pragma("foreign_keys", "true");
 
-        SqlitePool::connect_with(connect_options)
+        SqliteConnection::connect_with(&connect_options)
             .await
             .map_err(|e| sqlx_to_miette(e, "Failed to connect to database"))
     }
 
-    async fn create_readonly_pool(&self, shard_id: usize) -> Result<SqlitePool> {
+    async fn open_readonly_connection(&self, shard_id: usize) -> Result<SqliteConnection> {
         let db_path = format!("{}/shard_{}.db", self.data_dir, shard_id);
         let connect_options = shard_file_options(&db_path)
             .read_only(true)
             .busy_timeout(std::time::Duration::from_millis(5000));
 
-        SqlitePool::connect_with(connect_options)
+        SqliteConnection::connect_with(&connect_options)
             .await
             .map_err(|e| sqlx_to_miette(e, "Failed to connect to database read-only"))
     }
@@ -168,7 +168,7 @@ impl MigrationManager {
         cleanup_tmp(&tmp_path);
 
         // Default rollback journal mode avoids creating -wal/-shm sidecars
-        // before publishing; create_connection_pool switches to WAL once
+        // before publishing; open_shard_connection switches to WAL once
         // the shard is published.
         let connect_options = shard_file_options(&tmp_path)
             .create_if_missing(true)
@@ -393,12 +393,12 @@ impl MigrationManager {
                 Some(_) => {}
             }
 
-            let pool = self
-                .create_readonly_pool(i)
+            let mut conn = self
+                .open_readonly_connection(i)
                 .await
                 .wrap_err(format!("Failed to connect read-only to shard {}", i))?;
 
-            let tables = self.get_all_tables(&pool).await.wrap_err(format!(
+            let tables = self.get_all_tables(&mut conn).await.wrap_err(format!(
                 "Failed to list tables during preflight for shard {}",
                 i
             ))?;
@@ -417,7 +417,7 @@ impl MigrationManager {
                     let lower = ns_suffix.to_ascii_lowercase();
                     if let Some((prev_shard, prev_suffix)) = v0_namespace_spellings.get(&lower) {
                         if prev_suffix != ns_suffix {
-                            pool.close().await;
+                            let _ = conn.close().await;
                             return Err(miette::miette!(
                                 "Ambiguous legacy namespace tables across shards: shard {} has '{}' while shard {} has '{}'. Start Blobasaur to upgrade shards to schema v{} before resharding.",
                                 prev_shard,
@@ -432,13 +432,15 @@ impl MigrationManager {
                     }
                 }
             } else if version == crate::shard_manager::SHARD_SCHEMA_VERSION {
-                let check = self.validate_v1_namespace_metadata(&pool, i, &tables).await;
-                pool.close().await;
+                let check = self
+                    .validate_v1_namespace_metadata(&mut conn, i, &tables)
+                    .await;
+                let _ = conn.close().await;
                 check?;
                 continue;
             }
 
-            pool.close().await;
+            let _ = conn.close().await;
         }
         let schema_version = schema_version.map(|(_, v)| v).unwrap_or(0);
 
@@ -450,12 +452,12 @@ impl MigrationManager {
                 self.init_new_shard_atomically(i, schema_version).await?;
             }
 
-            let pool = self.create_connection_pool(i).await.wrap_err(format!(
-                "Failed to create connection pool for new shard {}",
-                i
-            ))?;
+            let mut conn = self
+                .open_shard_connection(i)
+                .await
+                .wrap_err(format!("Failed to connect to new shard {}", i))?;
 
-            warn_if_auto_vacuum_not_incremental(&pool, i).await;
+            warn_if_auto_vacuum_not_incremental(&mut conn, i).await;
 
             // Create the main blobs table
             sqlx::query(
@@ -468,7 +470,7 @@ impl MigrationManager {
                     version INTEGER NOT NULL DEFAULT 0
                 )",
             )
-            .execute(&pool)
+            .execute(&mut conn)
             .await
             .map_err(|e| {
                 sqlx_to_miette(
@@ -481,24 +483,26 @@ impl MigrationManager {
             sqlx::query(
                 "CREATE INDEX IF NOT EXISTS idx_expires_at ON blobs(expires_at) WHERE expires_at IS NOT NULL",
             )
-            .execute(&pool)
+            .execute(&mut conn)
             .await
             .map_err(|e| sqlx_to_miette(e, &format!("Failed to create expires_at index in new shard {}", i)))?;
 
-            pool.close().await;
+            conn.close()
+                .await
+                .map_err(|e| sqlx_to_miette(e, &format!("Failed to close new shard {}", i)))?;
         }
 
         // Migrate data from old shards to new shards
         for &old_shard_id in &source_shards {
             tracing::info!("Processing old shard {}", old_shard_id);
 
-            let old_pool = self
-                .create_connection_pool(old_shard_id)
+            let mut old_conn = self
+                .open_shard_connection(old_shard_id)
                 .await
                 .wrap_err(format!("Failed to connect to old shard {}", old_shard_id))?;
 
             // Get all table names (including namespaced tables)
-            let tables = self.get_all_tables(&old_pool).await.wrap_err(format!(
+            let tables = self.get_all_tables(&mut old_conn).await.wrap_err(format!(
                 "Failed to get tables from old shard {}",
                 old_shard_id
             ))?;
@@ -519,7 +523,7 @@ impl MigrationManager {
 
                 // Count records before migration
                 let count_query = format!("SELECT COUNT(*) as count FROM {}", table_name);
-                if let Ok(row) = sqlx::query(&count_query).fetch_one(&old_pool).await {
+                if let Ok(row) = sqlx::query(&count_query).fetch_one(&mut old_conn).await {
                     let count: i64 = row.get("count");
                     tracing::info!(
                         "Table {} in old shard {} has {} records",
@@ -529,7 +533,7 @@ impl MigrationManager {
                     );
                 }
 
-                self.migrate_table(&old_pool, &table_name, old_shard_id, schema_version)
+                self.migrate_table(&mut old_conn, &table_name, old_shard_id, schema_version)
                     .await
                     .wrap_err(format!(
                         "Failed to migrate table {} from old shard {}",
@@ -537,7 +541,9 @@ impl MigrationManager {
                     ))?;
             }
 
-            old_pool.close().await;
+            old_conn.close().await.map_err(|e| {
+                sqlx_to_miette(e, &format!("Failed to close old shard {}", old_shard_id))
+            })?;
         }
 
         if verify {
@@ -587,18 +593,16 @@ impl MigrationManager {
         let connect_options = shard_file_options(&db_path)
             .journal_mode(SqliteJournalMode::Delete)
             .busy_timeout(std::time::Duration::from_millis(5000));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(connect_options)
+        let mut conn = SqliteConnection::connect_with(&connect_options)
             .await
             .map_err(|e| {
                 sqlx_to_miette(e, &format!("Failed to open drained shard {}", shard_id))
             })?;
 
         let mut remaining: i64 = 0;
-        for table_name in self.get_all_tables(&pool).await? {
+        for table_name in self.get_all_tables(&mut conn).await? {
             let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {}", table_name))
-                .fetch_one(&pool)
+                .fetch_one(&mut conn)
                 .await
                 .map_err(|e| {
                     sqlx_to_miette(
@@ -611,7 +615,9 @@ impl MigrationManager {
                 })?;
             remaining += count;
         }
-        pool.close().await;
+        conn.close().await.map_err(|e| {
+            sqlx_to_miette(e, &format!("Failed to close drained shard {}", shard_id))
+        })?;
 
         if remaining > 0 {
             return Err(miette::miette!(
@@ -642,11 +648,11 @@ impl MigrationManager {
         Ok(())
     }
 
-    async fn get_all_tables(&self, pool: &SqlitePool) -> Result<Vec<String>> {
+    async fn get_all_tables(&self, conn: &mut SqliteConnection) -> Result<Vec<String>> {
         let rows = sqlx::query(
             "SELECT name FROM sqlite_master WHERE type='table' AND (name = 'blobs' OR name LIKE 'blobs\\_%' ESCAPE '\\') ORDER BY name",
         )
-        .fetch_all(pool)
+        .fetch_all(conn)
         .await
         .map_err(|e| sqlx_to_miette(e, "Failed to query table names"))?;
 
@@ -660,13 +666,13 @@ impl MigrationManager {
 
     async fn validate_v1_namespace_metadata(
         &self,
-        pool: &SqlitePool,
+        conn: &mut SqliteConnection,
         shard_id: usize,
         tables: &[String],
     ) -> Result<HashMap<String, String>> {
         let rows: Vec<(String, String)> =
             sqlx::query_as("SELECT namespace, table_name FROM blob_namespaces")
-                .fetch_all(pool)
+                .fetch_all(conn)
                 .await
                 .map_err(|e| {
                     sqlx_to_miette(
@@ -720,7 +726,7 @@ impl MigrationManager {
 
     async fn migrate_table(
         &self,
-        old_pool: &SqlitePool,
+        old_conn: &mut SqliteConnection,
         table_name: &str,
         current_old_shard: usize,
         schema_version: i64,
@@ -728,7 +734,7 @@ impl MigrationManager {
         // First, read only keys to determine which ones need to be migrated
         let keys_query = format!("SELECT key FROM {}", table_name);
         let key_rows = sqlx::query(&keys_query)
-            .fetch_all(old_pool)
+            .fetch_all(&mut *old_conn)
             .await
             .map_err(|e| {
                 sqlx_to_miette(e, &format!("Failed to read keys from table {}", table_name))
@@ -790,8 +796,8 @@ impl MigrationManager {
                 new_shard_id
             );
 
-            let new_pool = self
-                .create_connection_pool(new_shard_id)
+            let mut new_conn = self
+                .open_shard_connection(new_shard_id)
                 .await
                 .wrap_err(format!("Failed to connect to new shard {}", new_shard_id))?;
 
@@ -804,7 +810,7 @@ impl MigrationManager {
                         "SELECT namespace FROM blob_namespaces WHERE table_name = ?",
                     )
                     .bind(table_name)
-                    .fetch_optional(old_pool)
+                    .fetch_optional(&mut *old_conn)
                     .await
                     .map_err(|e| {
                         sqlx_to_miette(
@@ -838,7 +844,7 @@ impl MigrationManager {
                     None
                 };
 
-                let mut ddl_tx = new_pool.begin().await.map_err(|e| {
+                let mut ddl_tx = new_conn.begin().await.map_err(|e| {
                     sqlx_to_miette(
                         e,
                         &format!(
@@ -980,7 +986,7 @@ impl MigrationManager {
                     query = query.bind(key);
                 }
 
-                let records = query.fetch_all(old_pool).await.map_err(|e| {
+                let records = query.fetch_all(&mut *old_conn).await.map_err(|e| {
                     sqlx_to_miette(
                         e,
                         &format!("Failed to read batch of records from table {}", table_name),
@@ -990,7 +996,7 @@ impl MigrationManager {
                 let records_len = records.len();
 
                 // Insert records in a transaction
-                let mut tx = new_pool.begin().await.map_err(|e| {
+                let mut tx = new_conn.begin().await.map_err(|e| {
                     sqlx_to_miette(
                         e,
                         &format!("Failed to start transaction for new shard {}", new_shard_id),
@@ -1047,7 +1053,9 @@ impl MigrationManager {
                 );
             }
 
-            new_pool.close().await;
+            new_conn.close().await.map_err(|e| {
+                sqlx_to_miette(e, &format!("Failed to close new shard {}", new_shard_id))
+            })?;
         }
 
         // Delete migrated keys from the old shard in batches
@@ -1060,7 +1068,7 @@ impl MigrationManager {
             );
 
             for batch in keys_to_delete.chunks(BATCH_SIZE) {
-                let mut tx = old_pool.begin().await.map_err(|e| {
+                let mut tx = old_conn.begin().await.map_err(|e| {
                     sqlx_to_miette(
                         e,
                         &format!(
@@ -1130,16 +1138,16 @@ impl MigrationManager {
 
         // Count all records and check schema/metadata consistency across the new shards
         for new_shard_id in 0..self.new_shard_count {
-            let new_pool = self
-                .create_readonly_pool(new_shard_id)
-                .await
-                .wrap_err(format!(
-                    "Failed to connect read-only to new shard {}",
-                    new_shard_id
-                ))?;
+            let mut new_conn =
+                self.open_readonly_connection(new_shard_id)
+                    .await
+                    .wrap_err(format!(
+                        "Failed to connect read-only to new shard {}",
+                        new_shard_id
+                    ))?;
 
             let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-                .fetch_one(&new_pool)
+                .fetch_one(&mut new_conn)
                 .await
                 .map_err(|e| {
                     sqlx_to_miette(
@@ -1148,7 +1156,7 @@ impl MigrationManager {
                     )
                 })?;
             if !(0..=crate::shard_manager::SHARD_SCHEMA_VERSION).contains(&version) {
-                new_pool.close().await;
+                let _ = new_conn.close().await;
                 return Err(miette::miette!(
                     "Migration verification failed: shard {} has unsupported schema version v{}",
                     new_shard_id,
@@ -1158,7 +1166,7 @@ impl MigrationManager {
             match schema_version {
                 None => schema_version = Some((new_shard_id, version)),
                 Some((first_shard, expected)) if expected != version => {
-                    new_pool.close().await;
+                    let _ = new_conn.close().await;
                     return Err(miette::miette!(
                         "Migration verification failed: mismatched schema versions (shard {} is v{}, shard {} is v{})",
                         first_shard,
@@ -1170,24 +1178,24 @@ impl MigrationManager {
                 Some(_) => {}
             }
 
-            let tables = self.get_all_tables(&new_pool).await.wrap_err(format!(
+            let tables = self.get_all_tables(&mut new_conn).await.wrap_err(format!(
                 "Failed to get tables from new shard {}",
                 new_shard_id
             ))?;
 
             if version == crate::shard_manager::SHARD_SCHEMA_VERSION
                 && let Err(err) = self
-                    .validate_v1_namespace_metadata(&new_pool, new_shard_id, &tables)
+                    .validate_v1_namespace_metadata(&mut new_conn, new_shard_id, &tables)
                     .await
             {
-                new_pool.close().await;
+                let _ = new_conn.close().await;
                 return Err(err);
             }
 
             for table_name in tables {
                 let query = format!("SELECT COUNT(*) as count FROM {}", table_name);
                 let row = sqlx::query(&query)
-                    .fetch_one(&new_pool)
+                    .fetch_one(&mut new_conn)
                     .await
                     .map_err(|e| {
                         sqlx_to_miette(
@@ -1204,21 +1212,21 @@ impl MigrationManager {
                 *new_table_counts.entry(table_name).or_insert(0) += count as usize;
             }
 
-            new_pool.close().await;
+            let _ = new_conn.close().await;
         }
 
         // Verify that each key in the new shards is in the correct location
         // by checking that it maps to the shard where it was found
         for new_shard_id in 0..self.new_shard_count {
-            let new_pool = self
-                .create_readonly_pool(new_shard_id)
-                .await
-                .wrap_err(format!(
-                    "Failed to connect read-only to new shard {}",
-                    new_shard_id
-                ))?;
+            let mut new_conn =
+                self.open_readonly_connection(new_shard_id)
+                    .await
+                    .wrap_err(format!(
+                        "Failed to connect read-only to new shard {}",
+                        new_shard_id
+                    ))?;
 
-            let tables = self.get_all_tables(&new_pool).await.wrap_err(format!(
+            let tables = self.get_all_tables(&mut new_conn).await.wrap_err(format!(
                 "Failed to get tables from new shard {}",
                 new_shard_id
             ))?;
@@ -1226,7 +1234,7 @@ impl MigrationManager {
             for table_name in tables {
                 let query = format!("SELECT key FROM {}", table_name);
                 let rows = sqlx::query(&query)
-                    .fetch_all(&new_pool)
+                    .fetch_all(&mut new_conn)
                     .await
                     .map_err(|e| {
                         sqlx_to_miette(
@@ -1243,6 +1251,7 @@ impl MigrationManager {
                     let expected_shard = self.get_new_shard(&key);
 
                     if expected_shard != new_shard_id {
+                        let _ = new_conn.close().await;
                         return Err(miette::miette!(
                             "Migration verification failed: Key '{}' found in shard {} but should be in shard {}",
                             key,
@@ -1253,7 +1262,7 @@ impl MigrationManager {
                 }
             }
 
-            new_pool.close().await;
+            let _ = new_conn.close().await;
         }
 
         tracing::info!("Migration verification passed!");
@@ -1272,25 +1281,25 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
     use tempfile::TempDir;
 
-    async fn wal_shard(dir: &TempDir, shard_id: usize, rows: usize) -> SqlitePool {
+    async fn wal_shard(dir: &TempDir, shard_id: usize, rows: usize) -> SqliteConnection {
         let path = dir.path().join(format!("shard_{shard_id}.db"));
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal);
-        let pool = SqlitePool::connect_with(options).await.unwrap();
+        let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
         sqlx::query("CREATE TABLE blobs (key TEXT PRIMARY KEY, data BLOB)")
-            .execute(&pool)
+            .execute(&mut conn)
             .await
             .unwrap();
         for i in 0..rows {
             sqlx::query("INSERT INTO blobs (key, data) VALUES (?, x'00')")
                 .bind(format!("k{i}"))
-                .execute(&pool)
+                .execute(&mut conn)
                 .await
                 .unwrap();
         }
-        pool
+        conn
     }
 
     fn manager(dir: &TempDir) -> MigrationManager {
@@ -1300,7 +1309,7 @@ mod tests {
     #[tokio::test]
     async fn remove_drained_shards_removes_empty_shard_and_its_sidecars() {
         let dir = TempDir::new().unwrap();
-        wal_shard(&dir, 2, 0).await.close().await;
+        wal_shard(&dir, 2, 0).await.close().await.unwrap();
 
         manager(&dir).remove_drained_shard(2).await.unwrap();
 
@@ -1312,7 +1321,7 @@ mod tests {
     #[tokio::test]
     async fn remove_drained_shards_keeps_shard_with_records() {
         let dir = TempDir::new().unwrap();
-        wal_shard(&dir, 2, 1).await.close().await;
+        wal_shard(&dir, 2, 1).await.close().await.unwrap();
 
         let err = manager(&dir).remove_drained_shard(2).await.unwrap_err();
 
@@ -1324,11 +1333,12 @@ mod tests {
     async fn remove_drained_shards_keeps_shard_another_connection_holds() {
         let dir = TempDir::new().unwrap();
         // Left open, so the shard can't leave WAL mode.
-        let _pool = wal_shard(&dir, 2, 0).await;
+        let conn = wal_shard(&dir, 2, 0).await;
 
         let err = manager(&dir).remove_drained_shard(2).await.unwrap_err();
 
         assert!(err.to_string().contains("database is locked"), "{err}");
         assert!(dir.path().join("shard_2.db").exists());
+        conn.close().await.unwrap();
     }
 }
